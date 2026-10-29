@@ -298,6 +298,8 @@ struct Configuration {
     Object compiler;
     Object descriptor;
     Object factory;
+    MTLTextureUsage depthUsage = 0;
+    MTLTextureUsage motionUsage = 0;
     MTLPixelFormat color = MTLPixelFormatInvalid;
     MTLPixelFormat ui = MTLPixelFormatInvalid;
     MTLPixelFormat sourceColor = MTLPixelFormatInvalid;
@@ -308,6 +310,7 @@ struct Configuration {
     MTLPixelFormat motion = MTLPixelFormatRG16Float;
     NSUInteger width = 0, height = 0, outputWidth = 0, outputHeight = 0;
     bool distortionEnabled = false;
+    bool requiresPreviousColor = true;
     Object decodePipeline;
     Object decodeSceneUiPipeline;
     Object depthPipeline;
@@ -395,7 +398,7 @@ struct Snapshot {
     float previousJitterUvY = 0;
 };
 
-// Scratch never contains input snapshots or current/previous scene history.
+// Scratch never contains input snapshots or the current scene.
 struct Scratch {
     std::shared_ptr<Configuration> configuration;
     bool inferUi = false;
@@ -461,6 +464,7 @@ struct State {
     void clearFrames() {
         while (frameCount) frames[--frameCount].snapshot.reset();
     }
+    // macOS 26 has no requiresPrevColorTexture=NO descriptor contract.
     std::shared_ptr<TextureOwner> history;
     std::shared_ptr<Configuration> historyConfiguration;
     yaagl_fsr_fg_dispatch_packet historyDispatch{};
@@ -509,7 +513,7 @@ std::shared_ptr<Configuration> configure(
     const yaagl_fsr_fg_prepare_packet& packet,
     id<MTLTexture> depth, MTLPixelFormat sourceColor, MTLPixelFormat sourceUi,
     NSUInteger outputWidth, NSUInteger outputHeight, std::uint32_t transfer,
-    bool distortionEnabled) {
+    bool distortionEnabled, bool validationOnly = false) {
     if (@available(macOS 26.0, *)) {
         auto device = (id<MTLDevice>)command.value.device;
         // api() already validated Metal4 support for this same retained command.
@@ -521,7 +525,8 @@ std::shared_ptr<Configuration> configure(
         const bool cameraPresent = packet.camera_info_present != 0;
         // MetalFX consumes color, depth, and motion in one origin-zero active domain.
         for (const auto& cached : state.configurations) {
-            if (cached->device.get() == device &&
+            if ((validationOnly || cached->factory) &&
+                cached->device.get() == device &&
                 cached->color == color && cached->ui == ui &&
                 cached->sourceColor == sourceColor && cached->sourceUi == sourceUi &&
                 cached->transfer == transfer && cached->cameraPresent == cameraPresent &&
@@ -566,13 +571,30 @@ std::shared_ptr<Configuration> configure(
         descriptor.outputHeight = result->outputHeight;
         if (@available(macOS 27.0, *)) {
             descriptor.requiresPrevColorTexture = NO;
+            result->requiresPreviousColor = false;
             descriptor.distortionTextureEnabled = distortionEnabled;
         } else if (distortionEnabled) {
             return {};
         }
 
-        result->factory = result->makeInterpolator();
+        // Source interpretation belongs to history continuity, not the native
+        // descriptor. Configurations with identical descriptors share one effect.
+        for (const auto& cached : state.configurations) {
+            if (cached->factory && cached->device.get() == device &&
+                cached->color == color && cached->ui == ui &&
+                cached->depth == depthFormat && cached->motion == motion &&
+                cached->width == outputWidth && cached->height == outputHeight &&
+                cached->outputWidth == outputWidth && cached->outputHeight == outputHeight &&
+                cached->distortionEnabled == distortionEnabled) {
+                result->factory = cached->factory;
+                break;
+            }
+        }
+        if (!result->factory) result->factory = result->makeInterpolator();
         if (!result->factory) return {};
+        auto nativeInputs = (id<MTLFXFrameInterpolatorBase>)result->factory.get();
+        result->depthUsage = nativeInputs.depthTextureUsage;
+        result->motionUsage = nativeInputs.motionTextureUsage;
         auto& kernels = state.kernels;
         if (kernels.library && ((id<MTLLibrary>)kernels.library.get()).device != device)
             kernels = {};
@@ -622,6 +644,9 @@ std::shared_ptr<Configuration> configure(
             !result->encodePipeline || (distortionEnabled && !result->distortionPipeline))
             return {};
         constexpr std::size_t configurationCacheLimit = 8;
+        // Prepare needs only validated input usages. Its recorded snapshot must
+        // not retain a render-sized effect that Generate never executes.
+        if (validationOnly) result->factory = {};
         if (state.configurations.size() == configurationCacheLimit)
             state.configurations.erase(state.configurations.begin());
         state.configurations.push_back(result);
@@ -1266,13 +1291,16 @@ bool PreparedFrame::encode(
                 auto& state = *impl_->state;
                 const std::uint64_t frame = impl_->dispatch.frame_id;
                 bool reset = impl_->reset || impl_->snapshot->parameters.reset ||
-                    !state.history || !state.historyConfiguration ||
+                    !state.historyConfiguration ||
                     !sameConfiguration(configuration, *state.historyConfiguration) ||
                     !sameHistoryValues(impl_->dispatch, state.historyDispatch) ||
                     state.historyFrame + 1 != frame;
-                execution->previousScene = reset ? execution->currentScene : state.history;
-                Object previous = execution->previousScene->texture;
-
+                Object previous;
+                if (configuration.requiresPreviousColor) {
+                    reset = reset || !state.history;
+                    execution->previousScene = reset ? execution->currentScene : state.history;
+                    previous = execution->previousScene->texture;
+                }
                 id<MTLTexture> present = (id<MTLTexture>)impl_->first.get();
                 id<MTLTexture> scene = impl_->third
                     ? (id<MTLTexture>)impl_->third.get() : present;
@@ -1678,6 +1706,10 @@ bool PreparedFrame::encode(
                         effect.worldToViewMatrix = view;
                         effect.viewToClipMatrix = projection;
                     }
+                } else if (@available(macOS 27.0, *)) {
+                    // A camera-less interpretation can reuse a camera factory.
+                    effect.worldToViewMatrix = matrix_identity_float4x4;
+                    effect.viewToClipMatrix = matrix_identity_float4x4;
                 }
 
                 // Record the encode before MetalFX can report it to the HUD.
@@ -1691,9 +1723,11 @@ bool PreparedFrame::encode(
                         scheduleHudRowRemoval();
                     }
                 }
-                // A stale replay can still advance the reused native interpolator.
-                // Invalidate continuity before encoding, including partial failure.
-                if (!currentGeneration && state.historyConfiguration == impl_->configuration)
+                // Every attempt can advance the shared native history, even if
+                // scatter or the disable hint subsequently fails. Only complete
+                // current-generation success may republish continuity below.
+                if (state.historyConfiguration &&
+                    state.historyConfiguration->factory.get() == interpolator.get())
                     state.historyConfiguration.reset();
                 [(id<MTL4FXFrameInterpolator>)interpolator.get()
                     encodeToCommandBuffer:(id<MTL4CommandBuffer>)buffer];
@@ -1736,7 +1770,8 @@ bool PreparedFrame::encode(
                 // A queued command may encode after OFF (or after a subsequent ON).
                 // Its output remains owned by the command, but must not seed new history.
                 if (currentGeneration) {
-                    state.history = execution->currentScene;
+                    if (configuration.requiresPreviousColor)
+                        state.history = execution->currentScene;
                     state.historyConfiguration = impl_->configuration;
                     state.historyDispatch = impl_->dispatch;
                     state.historyFrame = frame;
@@ -1999,10 +2034,10 @@ std::uint32_t api(std::uint32_t operation, void* arguments) noexcept {
                     configure(*state, command, *p, depth,
                         MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid,
                         p->render_width, p->render_height,
-                        FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB, false);
+                        FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB, false, true);
                 if (!configuration) return finish(Unsupported);
                 if (!state->generationEnabled) {
-                    // Retain the validated configuration for the first enabled Prepare.
+                    // Retain validated usages for the first enabled Prepare.
                     state->providerSelected = true;
                     state->metalDevice = Object((id)command.value.device);
                     return finish(Ok);
@@ -2015,18 +2050,16 @@ std::uint32_t api(std::uint32_t operation, void* arguments) noexcept {
                 snapshot->depthHeight = p->render_height;
                 snapshot->motionWidth = motionWidth;
                 snapshot->motionHeight = motionHeight;
-                auto nativeInputs =
-                    (id<MTLFXFrameInterpolatorBase>)configuration->factory.get();
                 snapshot->depth = acquireTexture(
                     state->snapshotDepth, state->generationEnabled,
                     (id<MTLDevice>)configuration->device.get(), configuration->depth,
                     p->render_width, p->render_height,
-                    nativeInputs.depthTextureUsage | MTLTextureUsageShaderRead);
+                    configuration->depthUsage | MTLTextureUsageShaderRead);
                 snapshot->motion = acquireTexture(
                     state->snapshotMotion, state->generationEnabled,
                     (id<MTLDevice>)configuration->device.get(), motion.pixelFormat,
                     motionWidth, motionHeight,
-                    nativeInputs.motionTextureUsage | MTLTextureUsageShaderRead);
+                    configuration->motionUsage | MTLTextureUsageShaderRead);
                 if (!snapshot->depth->texture || !snapshot->motion->texture)
                     return finish(Unsupported);
                 state->capturePreparedJitter(*snapshot, frame);

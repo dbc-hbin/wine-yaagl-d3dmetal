@@ -15,6 +15,7 @@
 
 #include "../../include/yaagl_fsr3_lifetime.h"
 #include "../../d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/framegeneration/fsr3/include/ffx_provider_fsr3framegeneration.h"
+#include "../../d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/framegeneration/fsr3/include/ffx_frameinterpolation.h"
 #include "../../d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_opticalflow_shaderblobs.h"
 #include "../../d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_frameinterpolation_shaderblobs.h"
 #include "../../d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/backend/dx12/ffx_dx12.h"
@@ -81,9 +82,19 @@ static_assert(sizeof(Provider) == 0x28);
 std::mutex installationMutex;
 ffxProvider_Fsr3FrameGeneration sourceProvider;
 Provider proxy{};
+Provider retiredProxy{};
 const unsigned char* nativeBase;
 NativeCreate originalCreate;
 PfnFfxConfigure nativeConfigure;
+
+// Preserve the native context's debug routing after its unused effect retires.
+// No backend, scratch, GPU resource or device owner survives in this header.
+struct RetiredContext {
+    InternalContextHeader header;
+    Allocator allocator;
+    ffxApiMessage message;
+    std::uint32_t debugLevel;
+};
 
 template<class T> T nativeFunction(std::uint32_t rva) {
     return reinterpret_cast<T>(const_cast<unsigned char*>(nativeBase) + rva);
@@ -118,15 +129,63 @@ ffxReturnCode_t create(void* provider, ffxContext* context, ffxCreateContextDesc
     });
 }
 ffxReturnCode_t destroy(void*, ffxContext* context, const ffxAllocationCallbacks** allocation) {
+    if (context && *context &&
+        static_cast<InternalContextHeader*>(*context)->provider == reinterpret_cast<ffxProvider*>(&retiredProxy)) {
+        auto* retired = static_cast<RetiredContext*>(*context);
+        Allocator creator = retired->allocator;
+        *context = nullptr;
+        return invoke([&] { creator.destruct(retired); return FFX_API_RETURN_OK; });
+    }
     return invoke([&] { Allocator allocator{*allocation}; return sourceProvider.DestroyContext(context, allocator); });
 }
 ffxReturnCode_t configure(const void*, ffxContext* context, const ffxConfigureDescHeader* desc) {
+    if (!context || !*context || !desc) return FFX_API_RETURN_ERROR_PARAMETER;
+    const bool retired = static_cast<InternalContextHeader*>(*context)->provider ==
+        reinterpret_cast<ffxProvider*>(&retiredProxy);
+    if (desc->type == YAAGL_FSR3_CONFIGURE_RETIRE) {
+        if (retired) return FFX_API_RETURN_OK;
+        if (desc->pNext) return FFX_API_RETURN_ERROR_PARAMETER;
+        const auto& request = *reinterpret_cast<const yaagl_fsr3_retire_desc*>(desc);
+        return invoke([&]() -> ffxReturnCode_t {
+            Allocator creator{request.allocation};
+            auto* replacement = creator.construct<RetiredContext>();
+            if (!replacement) return FFX_API_RETURN_ERROR_MEMORY;
+            replacement->header.provider = reinterpret_cast<ffxProvider*>(&retiredProxy);
+            replacement->allocator = creator;
+            replacement->message = request.message;
+            replacement->debugLevel = request.debug_level;
+            const auto result = sourceProvider.DestroyContext(context, creator);
+            // Source destruction consumes its owners even on release failure.
+            *context = replacement;
+            return result;
+        });
+    }
+    if (retired) {
+        if (desc->type != FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1 || desc->pNext)
+            return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
+        const auto& debug = *reinterpret_cast<const ffxConfigureDescGlobalDebug1*>(desc);
+        return invoke([&] {
+            if (ffxFrameInterpolationSetGlobalDebugMessage(
+                    reinterpret_cast<ffxMessageCallback>(debug.fpMessage), debug.debugLevel) != FFX_OK)
+                return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+            auto* owner = static_cast<RetiredContext*>(*context);
+            owner->message = debug.fpMessage;
+            owner->debugLevel = debug.debugLevel;
+            return FFX_API_RETURN_OK;
+        });
+    }
     return invoke([&] { return sourceProvider.Configure(context, desc); });
 }
 ffxReturnCode_t query(const void*, ffxContext* context, ffxQueryDescHeader* desc) {
+    if (context && *context &&
+        static_cast<InternalContextHeader*>(*context)->provider == reinterpret_cast<ffxProvider*>(&retiredProxy))
+        return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
     return invoke([&] { return sourceProvider.Query(context, desc); });
 }
 ffxReturnCode_t dispatch(const void*, ffxContext* context, const ffxDispatchDescHeader* desc) {
+    if (context && *context &&
+        static_cast<InternalContextHeader*>(*context)->provider == reinterpret_cast<ffxProvider*>(&retiredProxy))
+        return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
     return invoke([&] { return sourceProvider.Dispatch(context, desc); });
 }
 const ProviderVtable providerTable{destroyProvider, canProvide, isSupported, create, destroy, configure, query, dispatch};
@@ -251,6 +310,7 @@ int install(HMODULE module) {
         originalCreate = nativeFunction<NativeCreate>(kCreateRva);
         nativeConfigure = reinterpret_cast<PfnFfxConfigure>(GetProcAddress(module, "ffxConfigure"));
         proxy = {&providerTable, 1, sourceProvider.GetId(), FFX_API_EFFECT_ID_FRAMEGENERATION, sourceProvider.GetVersionName()};
+        retiredProxy = proxy;
     }
     auto* slot = reinterpret_cast<void**>(const_cast<unsigned char*>(nativeBase) + kVtableRva + offsetof(ProviderVtable, create));
     DWORD protection, unused;

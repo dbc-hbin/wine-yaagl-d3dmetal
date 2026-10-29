@@ -1457,13 +1457,13 @@ int main(void)
 '''
 
 
-def compile_and_run(code, cxx=False):
+def compile_and_run(code, cxx=False, flags=()):
     with tempfile.TemporaryDirectory(prefix="yaagl-fsr-lifecycle-") as directory:
         source = pathlib.Path(directory) / ("lifecycle.cpp" if cxx else "lifecycle.c")
         binary = pathlib.Path(directory) / "lifecycle"
         source.write_text(code)
         compiler = ("clang++", "-std=c++20", "-arch", "x86_64", "-Wl,-adhoc_codesign") if cxx else ("clang", "-std=c11")
-        subprocess.run((*compiler, "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra",
+        subprocess.run((*compiler, *flags, "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra",
                         "-Werror", "-pthread", "-I", str(ROOT / "include"),
                         "-iquote", str(ROOT),
                         str(source), "-o", str(binary)), check=True, timeout=60)
@@ -1471,6 +1471,340 @@ def compile_and_run(code, cxx=False):
 
 
 class FsrLifecycleTest(unittest.TestCase):
+    def test_query_from_exclusive_configure_callback(self):
+        source = (ROOT / "dlls/amd_fidelityfx_framegeneration_dx12/main.c").read_text()
+        query = section(source, "ffxReturnCode_t ffxQuery(", "ffxReturnCode_t ffxDispatch(")
+        retirement = section(source,
+            "                InterlockedExchange(&context->mode, CONTEXT_METALFX);",
+            "                if (context->native_config_valid)")
+        compile_and_run(COMMON + r'''
+#include <wchar.h>
+#define __declspec(attribute)
+#include "yaagl_fsr3_lifetime.h"
+#include "d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/framegeneration/include/ffx_framegeneration.h"
+#define TRUE 1
+#define FALSE 0
+#define AUTOMATIC_PROVIDER_ID UINT64_C(1)
+#define METALFX_PROVIDER_ID UINT64_C(2)
+typedef int BOOL;
+typedef pthread_rwlock_t SRWLOCK;
+enum context_mode { CONTEXT_NATIVE, MODE_PENDING, CONTEXT_METALFX, CONTEXT_SWAPCHAIN };
+struct fg_context {
+    SRWLOCK configure_lock, original_lock;
+    enum context_mode mode;
+    ffxContext original;
+    BOOL original_source;
+    ffxApiMessage message;
+    uint32_t debug_level;
+};
+static struct fg_context contexts[2];
+static unsigned native_calls, retirement_queries;
+static const char automatic_provider_name[] = "automatic", metalfx_provider_name[] = "metalfx";
+static void AcquireSRWLockShared(SRWLOCK *lock) {
+    /* Real exclusive ownership must reject the old recursive/cross-context
+     * configure-lock acquisition immediately, rather than hang this test. */
+    assert(!pthread_rwlock_tryrdlock(lock));
+}
+static void ReleaseSRWLockShared(SRWLOCK *lock) { assert(!pthread_rwlock_unlock(lock)); }
+static void AcquireSRWLockExclusive(SRWLOCK *lock) { assert(!pthread_rwlock_trywrlock(lock)); }
+static void ReleaseSRWLockExclusive(SRWLOCK *lock) { assert(!pthread_rwlock_unlock(lock)); }
+static BOOL in_context_callback(struct fg_context *context) { (void)context; return FALSE; }
+static enum context_mode context_mode(const struct fg_context *context) { return context->mode; }
+static void InterlockedExchange(enum context_mode *mode, enum context_mode value) { *mode = value; }
+static struct fg_context *acquire_context(ffxContext *handle) {
+    assert(handle && (*handle == &contexts[0] || *handle == &contexts[1]));
+    return *handle;
+}
+static void release_context(struct fg_context *context) { (void)context; }
+static BOOL valid_chain(const ffxQueryDescHeader *desc) { return desc != NULL; }
+static BOOL have_native(void) { return TRUE; }
+static ffxReturnCode_t query_versions(ffxQueryDescHeader *desc) { (void)desc; return FFX_API_RETURN_OK; }
+static struct FfxApiEffectMemoryUsage *memory_query_output(ffxQueryDescHeader *desc) {
+    return ((struct ffxQueryDescFrameGenerationGetGPUMemoryUsage *)desc)->gpuMemoryUsageFrameGeneration;
+}
+static ffxReturnCode_t query_unreported_memory(const ffxQueryDescHeader *desc) {
+    (void)desc; return FFX_API_RETURN_OK;
+}
+static const ffxAllocationCallbacks *context_allocator(const struct fg_context *context) {
+    (void)context; return NULL;
+}
+ffxReturnCode_t ffxQuery(ffxContext *, ffxQueryDescHeader *);
+static void debug_query(struct fg_context *context, uint64_t expected) {
+    ffxContext handle = context;
+    struct ffxQueryGetProviderVersion query = {0};
+    query.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+    assert(ffxQuery(&handle, &query.header) == FFX_API_RETURN_OK);
+    assert(query.versionId == expected);
+}
+static ffxReturnCode_t native_query(ffxContext *original, ffxQueryDescHeader *desc) {
+    assert(original == &contexts[0].original || original == &contexts[1].original);
+    ++native_calls;
+    ((struct ffxQueryGetProviderVersion *)desc)->versionId = 99;
+    return FFX_API_RETURN_OK;
+}
+static ffxReturnCode_t native_retire(ffxContext *original, const ffxConfigureDescHeader *desc) {
+    struct fg_context *context = original == &contexts[0].original ? &contexts[0] : &contexts[1];
+    assert(desc->type == YAAGL_FSR3_CONFIGURE_RETIRE && context->mode == CONTEXT_METALFX);
+    /* Destroy can synchronously emit a debug message that queries this same
+     * context. The original-effect barrier must already have been released. */
+    debug_query(context, METALFX_PROVIDER_ID);
+    ++retirement_queries;
+    return FFX_API_RETURN_OK;
+}
+static struct {
+    ffxReturnCode_t (*query)(ffxContext *, ffxQueryDescHeader *);
+    ffxReturnCode_t (*configure)(ffxContext *, const ffxConfigureDescHeader *);
+} native = {native_query, native_retire};
+''' + query + r'''
+static void select_translation(struct fg_context *context) {
+    ffxReturnCode_t result = FFX_API_RETURN_OK;
+''' + retirement + r'''
+    assert(result == FFX_API_RETURN_OK);
+}
+static void *delegated_debug_query(void *context) {
+    debug_query(context, 99);
+    return NULL;
+}
+int main(void) {
+    (void)wait_for;
+    (void)in_context_callback;
+    (void)AcquireSRWLockExclusive;
+    (void)ReleaseSRWLockExclusive;
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!pthread_rwlock_init(&contexts[i].configure_lock, NULL));
+        assert(!pthread_rwlock_init(&contexts[i].original_lock, NULL));
+        contexts[i].mode = CONTEXT_NATIVE;
+        contexts[i].original = &contexts[i];
+        contexts[i].original_source = TRUE;
+        assert(!pthread_rwlock_wrlock(&contexts[i].configure_lock));
+    }
+    /* Same-context native warning, cross-context presenter query, and a query
+     * delegated to another thread all encounter real exclusive config owners. */
+    debug_query(&contexts[0], 99);
+    debug_query(&contexts[1], 99);
+    pthread_t worker;
+    assert(!pthread_create(&worker, NULL, delegated_debug_query, &contexts[0]));
+    assert(!pthread_join(worker, NULL));
+    select_translation(&contexts[0]);
+    debug_query(&contexts[1], 99);
+    select_translation(&contexts[1]);
+    debug_query(&contexts[0], METALFX_PROVIDER_ID);
+    assert(native_calls == 4 && retirement_queries == 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!pthread_rwlock_unlock(&contexts[i].configure_lock));
+        assert(!pthread_rwlock_destroy(&contexts[i].configure_lock));
+        assert(!pthread_rwlock_destroy(&contexts[i].original_lock));
+    }
+    puts("FG query: exclusive configure owners and retirement debug reentrancy passed");
+}
+''')
+
+    def test_query_selection_retirement(self):
+        source = (ROOT / "dlls/amd_fidelityfx_framegeneration_dx12/main.c").read_text()
+        query = section(source, "ffxReturnCode_t ffxQuery(", "ffxReturnCode_t ffxDispatch(")
+        compile_and_run(r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+#define __declspec(attribute)
+#include "d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/framegeneration/include/ffx_framegeneration.h"
+#define TRUE 1
+#define FALSE 0
+#define AUTOMATIC_PROVIDER_ID UINT64_C(1)
+#define METALFX_PROVIDER_ID UINT64_C(2)
+typedef int BOOL;
+typedef int SRWLOCK;
+enum context_mode { CONTEXT_NATIVE, MODE_PENDING, CONTEXT_METALFX, CONTEXT_SWAPCHAIN };
+struct fg_context { SRWLOCK original_lock; enum context_mode mode; ffxContext original; };
+static struct fg_context context;
+static unsigned readers, mode_reads, native_calls, references;
+static BOOL retire_requested, retired;
+static const char automatic_provider_name[] = "automatic", metalfx_provider_name[] = "metalfx";
+static void complete_retirement(void) {
+    assert(!readers);
+    retired = TRUE;
+    context.mode = CONTEXT_METALFX;
+    context.original = NULL;
+}
+static void AcquireSRWLockShared(SRWLOCK *lock) { assert(lock == &context.original_lock); ++readers; }
+static void ReleaseSRWLockShared(SRWLOCK *lock) {
+    assert(lock == &context.original_lock && readers == 1);
+    --readers;
+    if (retire_requested) complete_retirement();
+}
+static enum context_mode context_mode(const struct fg_context *value) {
+    enum context_mode observed = value->mode;
+    ++mode_reads;
+    /* Schedule selection immediately after the first pending observation. A
+     * shared lock must defer retirement until this query finishes routing. */
+    if (retire_requested && mode_reads == 1 && !readers) complete_retirement();
+    return observed;
+}
+static struct fg_context *acquire_context(ffxContext *handle) {
+    assert(handle && *handle == &context); ++references; return &context;
+}
+static void release_context(struct fg_context *value) { assert(value == &context && references); --references; }
+static BOOL valid_chain(const ffxQueryDescHeader *desc) { return desc != NULL; }
+static BOOL have_native(void) { return TRUE; }
+static ffxReturnCode_t query_versions(ffxQueryDescHeader *desc) { (void)desc; return FFX_API_RETURN_OK; }
+static struct FfxApiEffectMemoryUsage *memory_query_output(ffxQueryDescHeader *desc) {
+    return ((struct ffxQueryDescFrameGenerationGetGPUMemoryUsage *)desc)->gpuMemoryUsageFrameGeneration;
+}
+static ffxReturnCode_t query_unreported_memory(const ffxQueryDescHeader *desc) {
+    (void)desc; return FFX_API_RETURN_OK;
+}
+static ffxReturnCode_t native_query(ffxContext *original, ffxQueryDescHeader *desc) {
+    assert(original == &context.original && *original && !retired);
+    assert(readers == 1);
+    ++native_calls;
+    memory_query_output(desc)->totalUsageInBytes = 4096;
+    return FFX_API_RETURN_OK;
+}
+static struct { ffxReturnCode_t (*query)(ffxContext *, ffxQueryDescHeader *); } native = {native_query};
+static void reset(enum context_mode mode) {
+    memset(&context, 0, sizeof(context));
+    context.mode = mode; context.original = &context;
+    readers = mode_reads = native_calls = references = 0;
+    retire_requested = retired = FALSE;
+}
+''' + query + r'''
+int main(void) {
+    ffxContext handle = &context;
+    struct FfxApiEffectMemoryUsage usage;
+    struct ffxQueryDescFrameGenerationGetGPUMemoryUsage memory = {0};
+    struct ffxQueryGetProviderVersion version = {0};
+    memory.header.type = FFX_API_QUERY_DESC_TYPE_FRAMEGENERATION_GPU_MEMORY_USAGE;
+    memory.gpuMemoryUsageFrameGeneration = &usage;
+    reset(MODE_PENDING); retire_requested = TRUE;
+    memset(&usage, 0xff, sizeof(usage));
+    assert(ffxQuery(&handle, &memory.header) == FFX_API_RETURN_OK);
+    assert(retired && mode_reads == 1 && !native_calls && !usage.totalUsageInBytes &&
+        !usage.aliasableUsageInBytes && !readers && !references);
+    reset(MODE_PENDING); retire_requested = TRUE;
+    version.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+    assert(ffxQuery(&handle, &version.header) == FFX_API_RETURN_OK);
+    assert(retired && mode_reads == 1 && version.versionId == AUTOMATIC_PROVIDER_ID &&
+        version.versionName == automatic_provider_name && !readers && !references);
+    assert(ffxQuery(&handle, &version.header) == FFX_API_RETURN_OK);
+    assert(version.versionId == METALFX_PROVIDER_ID && version.versionName == metalfx_provider_name);
+    for (unsigned swapchain = 0; swapchain < 2; ++swapchain) {
+        reset(swapchain ? CONTEXT_SWAPCHAIN : CONTEXT_NATIVE);
+        assert(ffxQuery(&handle, &memory.header) == FFX_API_RETURN_OK);
+        assert(native_calls == 1 && mode_reads == 1 && usage.totalUsageInBytes == 4096 &&
+            !readers && !references);
+    }
+    puts("FG query: one mode snapshot, original-effect exclusion and native routing passed");
+}
+''')
+
+    def test_native_effect_retirement(self):
+        source = (ROOT / "dlls/amd_fidelityfx_framegeneration_dx12/fsr3-lifetime.cpp").read_text()
+        owner = section(source, "struct RetiredContext {", "template<class T> T nativeFunction(")
+        invoke = section(source, "template<class Operation>", "// This provider is permanently pinned")
+        operations = section(source, "ffxReturnCode_t destroy(void*", "ffxReturnCode_t query(")
+        compile_and_run(r'''
+#define __declspec(attribute)
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <map>
+#include "yaagl_fsr3_lifetime.h"
+#include "d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/api/internal/ffx_api_helper.h"
+#include "d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/api/internal/ffx_error.h"
+struct ffxProvider {};
+struct InternalContextHeader { ffxProvider* provider; };
+struct Provider {} retiredProxy, originalProxy;
+static std::map<void*, uint64_t> allocations;
+static bool refuse;
+static unsigned destroyed, forwarded, debugCalls, gpuOwners;
+static ffxReturnCode_t destroyResult;
+static ffxMessageCallback debugMessage;
+static uint32_t debugLevel;
+static void* allocate(void*, uint64_t size) {
+    if (refuse) return nullptr;
+    auto* result = std::malloc(size);
+    assert(result && allocations.emplace(result, size).second);
+    return result;
+}
+static void deallocate(void*, void* pointer) {
+    assert(allocations.erase(pointer) == 1);
+    std::free(pointer);
+}
+struct Original {
+    InternalContextHeader header;
+    Allocator allocator;
+};
+struct SourceProvider {
+    ffxReturnCode_t DestroyContext(ffxContext* handle, Allocator&) {
+        auto* original = static_cast<Original*>(*handle);
+        assert(original->header.provider == reinterpret_cast<ffxProvider*>(&originalProxy));
+        Allocator creator = original->allocator;
+        *handle = nullptr;
+        gpuOwners = 0;
+        ++destroyed;
+        creator.destruct(original);
+        return destroyResult;
+    }
+    ffxReturnCode_t Configure(ffxContext*, const ffxConfigureDescHeader*) {
+        ++forwarded;
+        return FFX_API_RETURN_OK;
+    }
+} sourceProvider;
+static FfxErrorCode ffxFrameInterpolationSetGlobalDebugMessage(ffxMessageCallback message, uint32_t level) {
+    ++debugCalls; debugMessage = message; debugLevel = level; return FFX_OK;
+}
+static void message(uint32_t, const wchar_t*) {}
+''' + owner + invoke + operations + r'''
+int main() {
+    ffxAllocationCallbacks callbacks{nullptr, allocate, deallocate};
+    for (auto result : {FFX_API_RETURN_OK, FFX_API_RETURN_ERROR_RUNTIME_ERROR}) {
+        destroyResult = result;
+        Allocator creator{&callbacks};
+        auto* original = creator.construct<Original>();
+        original->allocator = creator;
+        original->header.provider = reinterpret_cast<ffxProvider*>(&originalProxy);
+        ffxContext context = original;
+        gpuOwners = 17;
+        yaagl_fsr3_retire_desc request{};
+        request.header.type = YAAGL_FSR3_CONFIGURE_RETIRE;
+        request.allocation = &callbacks;
+        request.message = message;
+        request.debug_level = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_ERRORS;
+        request.header.pNext = &request.header;
+        assert(configure(nullptr, &context, &request.header) == FFX_API_RETURN_ERROR_PARAMETER);
+        assert(context == original && gpuOwners == 17 && allocations.size() == 1);
+        request.header.pNext = nullptr;
+        refuse = true;
+        assert(configure(nullptr, &context, &request.header) == FFX_API_RETURN_ERROR_MEMORY);
+        assert(context == original && gpuOwners == 17 && allocations.size() == 1);
+        refuse = false;
+        const auto oldDestroyed = destroyed;
+        assert(configure(nullptr, &context, &request.header) == result);
+        assert(context != original && gpuOwners == 0 && destroyed == oldDestroyed + 1);
+        assert(allocations.size() == 1 && allocations.begin()->second == sizeof(RetiredContext));
+        auto* retired = static_cast<RetiredContext*>(context);
+        assert(retired->message == message && retired->debugLevel == request.debug_level);
+        assert(configure(nullptr, &context, &request.header) == FFX_API_RETURN_OK);
+        assert(allocations.size() == 1 && destroyed == oldDestroyed + 1);
+        ffxConfigureDescGlobalDebug1 debug{};
+        debug.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
+        debug.fpMessage = message;
+        debug.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
+        assert(configure(nullptr, &context, &debug.header) == FFX_API_RETURN_OK);
+        assert(debugMessage == message && debugLevel == debug.debugLevel);
+        assert(retired->message == message && retired->debugLevel == debug.debugLevel);
+        ffxConfigureDescHeader unsupported{};
+        assert(configure(nullptr, &context, &unsupported) == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE);
+        const ffxAllocationCallbacks* unused = nullptr;
+        assert(destroy(nullptr, &context, &unused) == FFX_API_RETURN_OK);
+        assert(!context && allocations.empty() && destroyed == oldDestroyed + 1);
+    }
+    assert(debugCalls == 2 && forwarded == 0);
+}
+''', cxx=True, flags=("-fms-extensions",))
+
     def test_native_swapchain_failed_create(self):
         source = (ROOT / "dlls/amd_fidelityfx_framegeneration_dx12/main.c").read_text()
         sdk = ROOT / "d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"

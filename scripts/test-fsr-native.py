@@ -84,7 +84,8 @@ static std::vector<T> pixels(id<MTLDevice> device, id<MTLTexture> source,
 }
 
 static std::shared_ptr<const ExecutionLease> execute(id<MTLDevice> device,
-                                      const std::shared_ptr<const PreparedFrame>& prepared) {
+                                      const std::shared_ptr<const PreparedFrame>& prepared,
+                                      bool dormantBeforeSubmit=false) {
     auto queue = [device newMTL4CommandQueue];
     auto allocator = [device newCommandAllocator];
     auto command = [device newCommandBuffer];
@@ -97,6 +98,7 @@ static std::shared_ptr<const ExecutionLease> execute(id<MTLDevice> device,
     std::shared_ptr<const ExecutionLease> lease;
     assert(prepared->encode(command, fence, lease, &error));
     [command endCommandBuffer];
+    if(dormantBeforeSubmit) prepared->impl_->feature->markDormant();
     auto done = dispatch_semaphore_create(0);
     auto options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
@@ -204,6 +206,62 @@ static void cachedExtentRegression(id<MTLDevice> device, id<MTL4Compiler> compil
         }
     [referenceOutput release]; [output release]; [motion release];
     [depth release]; [color release];
+}
+
+static void dormantGenerationRegression(id<MTLDevice> device, id<MTL4Compiler> compiler) {
+    auto feature=makeFeature(device,compiler,true);
+    auto color=sharedTexture(device,MTLPixelFormatRGBA16Float,64,48);
+    auto depth=sharedTexture(device,MTLPixelFormatR32Float,64,48);
+    auto motion=sharedTexture(device,MTLPixelFormatRG16Float,64,48);
+    auto output=texture(device,MTLPixelFormatRGBA16Float,256,192,
+        MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite);
+    std::vector<_Float16> colors(64*48*4,.5f),vectors(64*48*2,0);
+    std::vector<float> depths(64*48,.5f);
+    [color replaceRegion:MTLRegionMake2D(0,0,64,48) mipmapLevel:0
+        withBytes:colors.data() bytesPerRow:64*8];
+    [depth replaceRegion:MTLRegionMake2D(0,0,64,48) mipmapLevel:0
+        withBytes:depths.data() bytesPerRow:64*4];
+    [motion replaceRegion:MTLRegionMake2D(0,0,64,48) mipmapLevel:0
+        withBytes:vectors.data() bytesPerRow:64*4];
+    FrameInfo frame{};
+    frame.color=color; frame.depth=depth; frame.motionVectors=motion; frame.output=output;
+    frame.inputContent={64,48}; frame.colorRect=frame.depthRect=frame.motionRect={0,0,64,48};
+    frame.motionVectorScaleX=64; frame.motionVectorScaleY=-48;
+    std::array<std::weak_ptr<ScalerGeneration>,8> observed;
+    std::shared_ptr<const PreparedFrame> retained;
+    for(unsigned i=0;i<observed.size();++i) {
+        frame.outputRect={0,0,128+2*i,96+2*i};
+        auto prepared=prepare(feature,frame,{});
+        observed[i]=prepared->impl_->generation;
+        if(i==7) retained=prepared;
+    }
+    const auto live=[&] {
+        unsigned count=0; for(const auto& generation:observed) count+=!generation.expired();
+        return count;
+    };
+    assert(live()==8);
+    auto lease=execute(device,retained,true);
+    assert(live()==1 && !feature->impl_->currentGeneration);
+    auto resumed=prepare(feature,frame,{});
+    assert(resumed->impl_->generation!=retained->impl_->generation);
+    assert(!resumed->impl_->generation->encodedActivation);
+    auto resumedLease=execute(device,resumed);
+    auto expected=pixels<_Float16>(device,output,4);
+    auto replay=execute(device,retained);
+    auto actual=pixels<_Float16>(device,output,4);
+    for(unsigned y=0;y<frame.outputRect.height;++y)
+        for(unsigned x=0;x<frame.outputRect.width;++x)
+            for(unsigned c=0;c<4;++c) {
+                const auto i=(y*256+x)*4+c;
+                assert(std::fabs(float(actual[i])-float(expected[i]))<.003f);
+            }
+    resumed.reset(); resumedLease.reset(); feature->markDormant();
+    retained.reset();
+    assert(live()==1); // GPU leases still own the original generation.
+    lease.reset(); replay.reset();
+    assert(live()==0);
+    [output release]; [motion release]; [depth release]; [color release];
+    puts("SR_DORMANT_GENERATIONS_PASS: 8 cached -> 1 retained -> 0; fresh history and retained replay");
 }
 
 static void dynamicExtentHistoryRegression(id<MTLDevice> device, id<MTL4Compiler> compiler) {
@@ -1054,6 +1112,12 @@ static void copiedInputPaddingRegression(id<MTLDevice> device, id<MTL4Compiler> 
         auto prepared=feature->prepare(f,{color,depth,motion,output,nullptr,reactive,nullptr},&error,{});
         assert(prepared);
         auto lease=execute(device,prepared);
+        // In-place edge blits must not reuse an optimized full-capacity texture
+        // for a padded frame, even after the same pool has seen both layouts.
+        const bool fullCapacity=w==width && h==height;
+        for(id<MTLTexture> scratch : {lease->impl_->stagedColor,lease->impl_->stagedDepth,
+                                    lease->impl_->stagedMotion,lease->impl_->stagedReactive})
+            assert(scratch && bool(scratch.allowGPUOptimizedContents)==fullCapacity);
         auto actualColor=pixels<_Float16>(device,lease->impl_->stagedColor,4);
         auto actualDepth=pixels<float>(device,lease->impl_->stagedDepth,1);
         auto actualMotion=pixels<_Float16>(device,lease->impl_->stagedMotion,2);
@@ -1264,6 +1328,7 @@ int main() {
         assert(compiler);
         colorRegression(device,compiler);
         cachedExtentRegression(device,compiler);
+        dormantGenerationRegression(device,compiler);
         dynamicExtentHistoryRegression(device,compiler);
         generatedPaddingRegression(device,compiler);
         copiedInputPaddingRegression(device,compiler);

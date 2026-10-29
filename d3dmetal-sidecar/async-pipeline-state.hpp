@@ -38,17 +38,24 @@ public:
     State(const State&) = delete;
     State& operator=(const State&) = delete;
 
-    std::uint64_t readyRevision(Key key) {
-        // A negative precheck avoids an extra mutex acquisition on pending
-        // draws. A zero observation is never sufficient: recheck under the lock.
-        if (active_.load(std::memory_order_relaxed)) return 0;
+    std::uint64_t readyRevision(Key key, void** pipeline = nullptr) {
+        // Keep one exact completed key on the owner. Other keys use the existing
+        // tree, never a traversal proportional to the owner's variant count.
+        const auto revision = publishedRevision_.load(std::memory_order_acquire);
+        if (!revision) return 0;
+        const auto* ready = ready_.load(std::memory_order_acquire);
+        if (ready && ready->key == key) {
+            if (publishedRevision_.load(std::memory_order_acquire) != revision) return 0;
+            if (pipeline) *pipeline = ready->pipeline;
+            return revision;
+        }
         std::lock_guard lock(mutex_);
-        // Another variant can publish owner-wide native failure. Do not bypass
-        // the existing unsafe-draw drain while any owner job is outstanding.
         if (stopped_ || active_.load(std::memory_order_relaxed)) return 0;
         const auto entry = results_.find(key);
-        return entry != results_.end() && entry->second.result.status == Status::Ready
-            ? revision_.load(std::memory_order_relaxed) : 0;
+        if (entry == results_.end() || entry->second.result.status != Status::Ready) return 0;
+        ready_.store(&entry->second.ready, std::memory_order_release);
+        if (pipeline) *pipeline = entry->second.result.pipeline;
+        return revision_.load(std::memory_order_relaxed);
     }
 
     bool matchesRevision(std::uint64_t revision) const noexcept {
@@ -62,6 +69,7 @@ public:
         if (inserted) {
             // Invalidate cached readiness before any new owner work can run,
             // including a variant that can publish owner-wide native failure.
+            publishedRevision_.store(0, std::memory_order_release);
             revision_.fetch_add(1, std::memory_order_release);
             active_.fetch_add(1, std::memory_order_relaxed);
             completed_.notify_all();
@@ -93,6 +101,7 @@ public:
     void stop() {
         std::lock_guard lock(mutex_);
         stopped_ = true;
+        publishedRevision_.store(0, std::memory_order_release);
         revision_.fetch_add(1, std::memory_order_release);
     }
 
@@ -121,15 +130,26 @@ private:
     void complete(Key key) {
         void* pipeline = compile_(key);
         std::lock_guard lock(mutex_);
-        results_.at(key).result = {pipeline ? Status::Ready : Status::Failed, pipeline};
-        active_.fetch_sub(1, std::memory_order_relaxed);
+        auto& entry = results_.at(key);
+        entry.result = {pipeline ? Status::Ready : Status::Failed, pipeline};
+        if (pipeline) {
+            entry.ready = {key, pipeline};
+            ready_.store(&entry.ready, std::memory_order_release);
+        }
+        if (active_.fetch_sub(1, std::memory_order_relaxed) == 1 && !stopped_)
+            publishedRevision_.store(revision_.load(std::memory_order_relaxed), std::memory_order_release);
         completed_.notify_all();
         // No owner access after releasing this lock: a drain may free it.
     }
 
+    struct Ready {
+        Key key{};
+        void* pipeline = nullptr;
+    };
     struct Entry {
         Result result;
         std::shared_ptr<std::atomic<bool>> claimed = std::make_shared<std::atomic<bool>>(false);
+        Ready ready;
     };
     Compile compile_;
     Enqueue enqueue_;
@@ -138,6 +158,8 @@ private:
     std::map<Key, Entry> results_;
     std::atomic<std::size_t> active_{0};
     std::atomic<std::uint64_t> revision_{1};
+    std::atomic<std::uint64_t> publishedRevision_{0};
+    std::atomic<const Ready*> ready_{nullptr};
     bool stopped_ = false;
 };
 
@@ -206,9 +228,16 @@ struct Recurrence {
 template<class Key>
 class TargetHistory final {
 public:
-    std::uint64_t identity() const noexcept { return identity_; }
+    TargetHistory() = default;
+    TargetHistory(const TargetHistory&) = delete;
+    TargetHistory& operator=(const TargetHistory&) = delete;
+    ~TargetHistory() { observationRevision_->store(0, std::memory_order_release); }
+
     std::uint64_t observationRevision() const noexcept {
-        return observationRevision_.load(std::memory_order_acquire);
+        return observationRevision_->load(std::memory_order_acquire);
+    }
+    const std::shared_ptr<std::atomic<std::uint64_t>>& observationToken() const noexcept {
+        return observationRevision_;
     }
 
     // The associated history mutex serializes access. Memoize only the last observed
@@ -222,7 +251,7 @@ public:
         // Positive observation tickets are issued only after use() completes
         // under the history lock. Invalidate them before any key/epoch/capacity
         // mutation, even if another thread completes it before the next draw.
-        observationRevision_.fetch_add(1, std::memory_order_release);
+        observationRevision_->fetch_add(1, std::memory_order_release);
         if (cleanedFrame_ != frame) {
             for (auto entry = uses_.begin(); entry != uses_.end();) {
                 if (entry->second.last + 1 < frame) entry = uses_.erase(entry);
@@ -246,9 +275,10 @@ public:
     }
 
 private:
-    inline static std::atomic<std::uint64_t> nextIdentity_{0};
-    const std::uint64_t identity_ = nextIdentity_.fetch_add(1, std::memory_order_relaxed) + 1;
-    std::atomic<std::uint64_t> observationRevision_{1};
+    // A memo may retain the token, never the texture/history. Zero invalidates
+    // every borrowed address before the associated history is destroyed.
+    std::shared_ptr<std::atomic<std::uint64_t>> observationRevision_ =
+        std::make_shared<std::atomic<std::uint64_t>>(1);
     std::map<Key, Recurrence> uses_;
     std::uint64_t cleanedFrame_ = 0;
     Key observedKey_{};

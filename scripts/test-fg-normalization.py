@@ -62,6 +62,7 @@ PROLOGUE = r'''
 #define __declspec(attribute)
 #include "ffx_framegeneration.h"
 #include "yaagl_fsr_fg_bridge.h"
+#include "yaagl_fsr3_lifetime.h"
 #define WINAPI
 #define TRUE 1
 #define FALSE 0
@@ -82,14 +83,18 @@ struct fg_context
 {
     LONG mode;
     ffxContext original;
+    BOOL original_source;
     uint64_t translated;
     SRWLOCK configure_lock;
+    SRWLOCK original_lock;
     CRITICAL_SECTION dispatch_lock;
     struct ffxConfigureDescFrameGeneration native_config;
     BOOL native_config_valid;
     uint32_t display_width, display_height, max_render_width, max_render_height;
     uint64_t last_prepare_frame_id;
     BOOL have_last_prepare_frame_id, depth_infinite;
+    ffxApiMessage message;
+    uint32_t debug_level;
 };
 struct callback_binding
 {
@@ -103,6 +108,7 @@ struct callback_scope { int unused; };
 struct native_api
 {
     ffxReturnCode_t (*dispatch)(ffxContext *, const ffxDispatchDescHeader *);
+    ffxReturnCode_t (*configure)(ffxContext *, const ffxConfigureDescHeader *);
 };
 static struct native_api native;
 static struct fg_context ctx;
@@ -117,7 +123,8 @@ static const ffxDispatchDescHeader *last_native_descriptor;
 static struct ffxDispatchDescFrameGenerationPrepareV2 last_native_prepare;
 static ffxDispatchDescFrameGeneration last_native_generation;
 static struct ffxConfigureDescFrameGeneration last_native_config;
-static int configure_calls;
+static int configure_calls, native_retires;
+static ffxReturnCode_t native_retire_result;
 #ifdef FG_HISTORY_FIXTURE
 extern ffxReturnCode_t fg_native_packet(void *packet);
 #endif
@@ -186,6 +193,14 @@ static ffxReturnCode_t native_dispatch(ffxContext *original,
     ++native_calls;
     return FFX_API_RETURN_OK;
 }
+static const ffxAllocationCallbacks *context_allocator(const struct fg_context *context)
+{ (void)context; return NULL; }
+static ffxReturnCode_t native_retire(ffxContext *original, const ffxConfigureDescHeader *header)
+{
+    assert(original == &ctx.original && header->type == YAAGL_FSR3_CONFIGURE_RETIRE);
+    ++native_retires;
+    return native_retire_result;
+}
 static ffxReturnCode_t configure_frame_generation(
     struct fg_context *context, const struct ffxConfigureDescFrameGeneration *desc)
 {
@@ -214,10 +229,14 @@ static void reset_state(int mode)
     last_native_descriptor = NULL;
     configure_calls = 0;
     ctx.mode = mode;
+    ctx.original_source = TRUE;
     ctx.display_width = ctx.display_height = 1920;
     ctx.max_render_width = ctx.max_render_height = 1920;
     ctx.translated = 17;
     native.dispatch = native_dispatch;
+    native.configure = native_retire;
+    native_retires = 0;
+    native_retire_result = FFX_API_RETURN_OK;
     callbacks = native_calls = bridge_calls = retired = reported = lock_promotes = 0;
     last_retired_frame = 0;
     bridge_result = FFX_API_RETURN_OK;
@@ -378,7 +397,7 @@ static void check_prepare(void)
 
     reset_state(MODE_PENDING);
     assert(DISPATCH(v2) == FFX_API_RETURN_OK);
-    assert(ctx.mode == CONTEXT_METALFX && bridge_calls == 1);
+    assert(ctx.mode == CONTEXT_METALFX && bridge_calls == 1 && native_retires == 1);
     assert(last_prepare.frame_id == 10 && !last_prepare.reset && last_prepare.camera_info_present);
     v2.frameID = 12;
     assert(DISPATCH(v2) == FFX_API_RETURN_OK && last_prepare.reset);
@@ -389,6 +408,7 @@ static void check_prepare(void)
     v2.reset = false;
     v2.frameID = 14;
     assert(DISPATCH(v2) == FFX_API_RETURN_OK && !last_prepare.reset);
+    assert(native_retires == 1);
     v1.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
     v1.frameID = 15;
     v1.commandList = v2.commandList;
@@ -432,15 +452,30 @@ static void check_prepare(void)
     bridge_result = BRIDGE_INELIGIBLE;
     assert(DISPATCH(v2) == FFX_API_RETURN_OK);
     assert(ctx.mode == CONTEXT_NATIVE && native_calls == 1 && bridge_calls == 1);
+    assert(!native_retires);
     reset_state(MODE_PENDING);
     bridge_result = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
     assert(DISPATCH(v2) == FFX_API_RETURN_ERROR_RUNTIME_ERROR);
     assert(ctx.mode == MODE_PENDING && native_calls == 0 && !ctx.have_last_prepare_frame_id);
+    assert(!native_retires);
     reset_state(MODE_PENDING);
     lock_promotes = 1;
     v2.header.pNext = &unknown;
     assert(DISPATCH(v2) == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE);
     assert(ctx.mode == CONTEXT_METALFX && native_calls == 0 && bridge_calls == 0);
+    reset_state(MODE_PENDING);
+    v2.header.pNext = NULL;
+    ctx.original_source = FALSE;
+    assert(DISPATCH(v2) == FFX_API_RETURN_OK && ctx.mode == CONTEXT_METALFX && !native_retires);
+    reset_state(MODE_PENDING);
+    native_retire_result = FFX_API_RETURN_ERROR_MEMORY;
+    assert(DISPATCH(v2) == FFX_API_RETURN_OK && ctx.mode == CONTEXT_METALFX && native_retires == 1);
+    ++v2.frameID;
+    assert(DISPATCH(v2) == FFX_API_RETURN_OK && native_retires == 1);
+    reset_state(MODE_PENDING);
+    native_retire_result = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+    assert(DISPATCH(v2) == FFX_API_RETURN_ERROR_RUNTIME_ERROR &&
+        ctx.mode == CONTEXT_METALFX && native_retires == 1 && !native_calls);
 }
 static void check_generation(void)
 {
@@ -1194,7 +1229,7 @@ static void factoryOwnershipFailures(id<MTLDevice> device) {
 }
 
 int main() {
-    std::array<id, 4> weak{}; // Unused factory, recorded factory, retired history, shared pipeline.
+    std::array<id, 4> weak{}; // Unused factory, recorded factory, idle scene, shared pipeline.
     std::shared_ptr<const PreparedFrame> recorded;
     bool uncounted = false;
     releaseHudRow(uncounted);
@@ -1294,9 +1329,10 @@ int main() {
         objc_initWeak(&weak[1], distortionConfiguration->factory.get());
         objc_initWeak(&weak[3], distortionConfiguration->decodePipeline.get());
         state->historyConfiguration = state->configurations.front();
-        state->history = acquireTexture(state->scene, true, device,
+        auto idleScene = acquireTexture(state->scene, true, device,
             MTLPixelFormatRGBA16Float, 128, 128, MTLTextureUsageShaderRead);
-        objc_initWeak(&weak[2], state->history->texture.get());
+        objc_initWeak(&weak[2], idleScene->texture.get());
+        idleScene.reset();
         auto impl = std::make_shared<PreparedFrame::Impl>();
         impl->state = state; impl->snapshot = snapshot;
         impl->configuration = distortionConfiguration;
@@ -1835,8 +1871,8 @@ struct JitterRunner {
         lease.reset();
         if (slot.idle) {
             assert(((id<MTLResidencySet>)slot.idle->residency.get()).allocationCount == 0);
-            assert(!prepared->impl_->state->history ||
-                slot.idle->output.get() != prepared->impl_->state->history->texture.get());
+            assert(!prepared->impl_->state->scene->idle ||
+                slot.idle->output.get() != prepared->impl_->state->scene->idle.get());
         }
         [colorReadback release];
         [readback release]; [buffer release]; [fence release]; [allocator release];
@@ -1909,7 +1945,7 @@ struct JitterRunner {
             .cancellationX = 0, .cancellationY = 0, .pixelsX = 4, .pixelsY = -4,
             .previousValid = false};
         encode(prepare(state, test), test);
-        assert(state->history && state->scratch->idle && state->historyFrame == 1);
+        assert(state->historyConfiguration && state->scratch->idle && state->historyFrame == 1);
 
         for (bool failFinish : {false, true}) {
             test.name = failFinish ? "prepass finish exception" : "prepass pipeline exception";
@@ -1927,7 +1963,6 @@ struct JitterRunner {
                 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
             prepared->impl_->second = uniformTexture(device, MTLPixelFormatRGBA16Float,
                 width, height, sentinel, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-            const auto history = state->history;
             const auto historyFrame = state->historyFrame;
             const auto historyConfiguration = state->historyConfiguration;
             const auto historyDispatch = state->historyDispatch;
@@ -2014,13 +2049,13 @@ struct JitterRunner {
             assert(fenceStages == (MTLStageBlit | MTLStageDispatch));
             assert(lease->impl_->prepared == prepared->impl_);
             assert(lease->impl_->scratch.get() == retiredScratch && !state->scratch->idle);
-            assert(lease->impl_->currentScene && lease->impl_->previousScene == history);
+            assert(lease->impl_->currentScene);
             const Object failedScene = lease->impl_->currentScene->texture;
             assert(!state->scene->idle);
             const id recordedEncoder = target;
             assert(std::any_of(lease->impl_->objects.begin(), lease->impl_->objects.end(),
                 [recordedEncoder](const Object& object) { return object.get() == recordedEncoder; }));
-            assert(state->history.get() == history.get() && state->historyFrame == historyFrame);
+            assert(state->historyFrame == historyFrame);
             assert(state->historyConfiguration == historyConfiguration);
             assert(state->historyDispatch.frame_id == historyDispatch.frame_id);
             assert(sameHistoryValues(state->historyDispatch, historyDispatch));
@@ -2058,8 +2093,8 @@ struct JitterRunner {
             [buffer release]; [fence release]; [allocator release];
 
             encode(prepared, test);
-            assert(state->history->texture.get() == failedScene.get());
-            assert(state->history.get() != history.get() && state->historyFrame == test.frame);
+            assert(state->scene->idle.get() == failedScene.get());
+            assert(state->historyFrame == test.frame);
             assert(state->historyConfiguration == prepared->impl_->configuration);
             assert(state->scratch->idle.get() == retiredScratch);
         }
@@ -2075,7 +2110,30 @@ struct JitterRunner {
                     .renderWidth = 64, .renderHeight = 64, .jitterX = 0, .jitterY = 0,
                     .cancellationX = 0, .cancellationY = 0, .pixelsX = 4, .pixelsY = -4,
                     .previousValid = false};
+                std::shared_ptr<PreparedFrame> pending;
+                JitterFrame pendingTest = test;
+                if (kind != 0) {
+                    test.frame = 10;
+                    encode(prepare(state, test), test);
+                    pendingTest = test;
+                    pendingTest.frame = 11;
+                    pendingTest.previousValid = true;
+                    pending = prepare(state, pendingTest);
+                    test.frame = 12;
+                    test.previousValid = true;
+                }
                 auto prepared = prepare(state, test);
+                if (kind != 0) {
+                    Command command;
+                    command.value.device = device; command.value.compiler = compiler;
+                    auto& impl = *prepared->impl_;
+                    impl.configuration = configure(*state, command, impl.snapshot->parameters,
+                        (id<MTLTexture>)impl.snapshot->depth->texture.get(),
+                        MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, 128, 128,
+                        FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB, false);
+                    assert(impl.configuration && pending->impl_->configuration != impl.configuration &&
+                        pending->impl_->configuration->factory.get() == impl.configuration->factory.get());
+                }
                 if (kind == 0) {
                     prepared->impl_->kind = PreparedFrame::Impl::Kind::Snapshot;
                     prepared->impl_->first = uniformTexture(device, MTLPixelFormatR32Float, 64, 64, .5f);
@@ -2176,7 +2234,7 @@ struct JitterRunner {
                     }
                 }
                 assert(!encoded && injected && target && lease && closes == 1 && updates == 1);
-                assert(!state->history);
+                assert(!state->historyConfiguration);
                 if (kind == 0) assert(!prepared->impl_->snapshot->produced);
                 [buffer endCommandBuffer];
                 auto done = dispatch_semaphore_create(0);
@@ -2191,6 +2249,20 @@ struct JitterRunner {
                 assert(((id<MTLResidencySet>)residency.get()).allocationCount != 0);
                 lease.reset();
                 assert(((id<MTLResidencySet>)residency.get()).allocationCount == 0);
+                if (pending) {
+                    auto hint = [device newBufferWithLength:3 * sizeof(std::uint32_t)
+                                                   options:MTLResourceStorageModeShared];
+                    assert(hint);
+                    auto* words = static_cast<std::uint32_t*>(hint.contents);
+                    words[0] = words[2] = 0xfeedfaceu; words[1] = UINT32_MAX;
+                    pending->impl_->disableInterpolation = Object(hint);
+                    pending->impl_->disableInterpolationOffset = sizeof(std::uint32_t);
+                    [hint release];
+                    // B reached MetalFX but failed afterwards. A/frame-11 must
+                    // reset, even though its old metadata followed A/frame-10.
+                    encode(pending, pendingTest, nullptr, nullptr, nullptr, nullptr, 1);
+                    assert(state->historyFrame == pendingTest.frame);
+                }
                 [allocator reset];
                 // The same prepared work must remain usable after the failed submission.
                 [buffer beginCommandBufferWithAllocator:allocator];
@@ -2208,7 +2280,7 @@ struct JitterRunner {
                 assert(dispatch_semaphore_wait(done,
                     dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) == 0);
                 if (kind == 0) assert(prepared->impl_->snapshot->produced);
-                else assert(state->history && state->historyFrame == 1);
+                else assert(state->historyConfiguration && state->historyFrame == test.frame);
                 lease.reset();
                 releaseHudRow(state->hudCounted);
                 [options release]; dispatch_release(done);
@@ -2322,24 +2394,27 @@ struct JitterRunner {
             .previousValid = false};
         std::shared_ptr<const ExecutionLease> writer, reader;
         encode(prepare(state, test), test, nullptr, nullptr, nullptr, nullptr, -1, &writer);
-        const Object first = state->history->texture;
+        const Object first = writer->impl_->currentScene->texture;
         ++test.frame; test.previousValid = true;
         encode(prepare(state, test), test, nullptr, nullptr, nullptr, nullptr, -1, &reader);
-        assert(reader->impl_->previousScene == writer->impl_->currentScene);
+        const Object second = reader->impl_->currentScene->texture;
+        assert(second.get() != first.get());
+        assert(!reader->impl_->previousScene && !state->history);
         assert(!state->scene->idle);
         writer.reset();
-        assert(!state->scene->idle && "reader must hold the previous writer's scene");
+        assert(state->scene->idle.get() == first.get() &&
+            "the next frame must not retain the previous scene");
         // A second overlapping reader is an independent lease, as on a retry
         // after partially encoded work. Neither can retire the other's texture.
         auto secondReader = std::make_shared<ExecutionLease::Impl>();
-        secondReader->previousScene = reader->impl_->previousScene;
+        secondReader->currentScene = reader->impl_->currentScene;
         reader.reset();
-        assert(!state->scene->idle);
+        assert(state->scene->idle.get() == first.get());
         secondReader.reset();
         assert(state->scene->idle.get() == first.get());
         ++test.frame;
         encode(prepare(state, test), test);
-        assert(state->history->texture.get() == first.get());
+        assert(state->scene->idle.get() == first.get());
         releaseHudRow(state->hudCounted);
 
         // Descriptor changes cannot consume an incompatible idle allocation.
@@ -2400,7 +2475,7 @@ struct JitterRunner {
         }
         config.enabled = 0;
         assert(api(YAAGL_FSR_FG_CONFIGURE, &config) == Ok);
-        assert(!state->scratch->idle && !state->history);
+        assert(!state->scratch->idle && !state->historyConfiguration);
         outstanding.reset();
         assert(!state->scratch->idle && "late retirement after OFF repopulated scratch");
         assert(!state->scene->idle && "late retirement after OFF repopulated scene");
@@ -3188,6 +3263,120 @@ int main() {
 '''
 
 
+NATIVE_PREVIOUS = NATIVE_JITTER[:NATIVE_JITTER.index("\nint main() {")] + r'''
+#include <objc/runtime.h>
+static IMP actualEncode;
+static bool supplyPrevious;
+static Object explicitPrevious, explicitResidency;
+static void previousControl(id effect, SEL selector, id<MTL4CommandBuffer> buffer) {
+    if (supplyPrevious) {
+        auto e = (id<MTLFXFrameInterpolatorBase>)effect;
+        id<MTLTexture> previous = e.shouldResetHistory ? e.colorTexture : (id<MTLTexture>)explicitPrevious.get();
+        assert(previous);
+        e.prevColorTexture = previous;
+        auto d = [MTLResidencySetDescriptor new]; d.initialCapacity=1;
+        NSError* error=nil;
+        auto residency=[previous.device newResidencySetWithDescriptor:d error:&error];
+        [d release];assert(residency && !error);
+        [residency addAllocation:previous];[residency commit];[residency requestResidency];
+        [buffer useResidencySet:residency];explicitResidency=Object(residency);[residency release];
+    }
+    reinterpret_cast<void(*)(id, SEL, id<MTL4CommandBuffer>)>(actualEncode)(effect, selector, buffer);
+}
+int main() { @autoreleasepool {
+    JitterRunner runner;
+    std::shared_ptr<State> states[3];
+    for (auto& s : states) {
+        s = std::make_shared<State>();
+        s->creation.display_width = 520; s->creation.display_height = 128;
+    }
+    using Pixel = std::array<__fp16, 4>;
+    std::vector<Pixel> previousCopy;
+    unsigned meaningful = 0, unequal = 0, meaningfulMask = 0;
+    Method method = nullptr;
+    for (unsigned frame = 1; frame <= 22; ++frame) { @autoreleasepool {
+        const unsigned width = frame < 9 ? 512 : 520;
+        const unsigned renderWidth = frame < 7 ? 256 : 384;
+        const bool camera = frame >= 11 && frame <= 18;
+        const bool ui = frame >= 15 && frame <= 18;
+        std::vector<Pixel> scene(520 * 128), overlay(520 * 128), present(scene.size());
+        for (unsigned y = 0; y < 128; ++y) for (unsigned x = 0; x < 520; ++x) {
+            const unsigned sx = (x + frame * 4) % 512;
+            const auto i = y * 520 + x;
+            scene[i] = {__fp16(.25f + .5f * ((sx / 8 + y / 16) & 1u)),
+                __fp16(.125f + sx / 1024.f), __fp16(.25f + y / 256.f), 1};
+            const float alpha = ui && x < 128 ? .25f : 0;
+            overlay[i] = {__fp16(alpha * .75f), __fp16(alpha * .125f), __fp16(alpha * .25f), __fp16(alpha)};
+            for (unsigned c = 0; c < 4; ++c) present[i][c] = float(overlay[i][c]) + (1-alpha)*float(scene[i][c]);
+        }
+        std::vector<Pixel> outputs[3];
+        for (unsigned mode = 0; mode < 3; ++mode) {
+            JitterFrame test{.name="previous color production control", .frame=frame,
+                .renderWidth=renderWidth, .renderHeight=128, .jitterX=0, .jitterY=0,
+                .cancellationX=0, .cancellationY=0, .pixelsX=width == 512 ? 4.0625f : 3.998046875f, .pixelsY=0,
+                .scaleX=16, .scaleY=4, .dispatchReset=frame==5 || mode==2,
+                .previousValid=frame!=1, .outputWidth=width};
+            auto prepared = runner.prepare(states[mode], test);
+            auto& impl = *prepared->impl_;
+            impl.first = pixelTexture(runner.device, MTLPixelFormatRGBA16Float, 520, 128, ui ? present : scene);
+            if (ui) {
+                impl.third = pixelTexture(runner.device, MTLPixelFormatRGBA16Float, 520, 128, scene);
+                impl.ui = pixelTexture(runner.device, MTLPixelFormatRGBA16Float, 520, 128, overlay);
+            }
+            impl.snapshot->motion->texture = uniformTexture(runner.device, MTLPixelFormatRG16Float,
+                renderWidth, 128, std::array<__fp16,2>{__fp16(4.f / 16 * renderWidth / width),0});
+            auto& p = impl.snapshot->parameters;
+            p.camera_info_present = camera;
+            p.camera_position[0] = camera ? .01f * (frame - 11) : 0;
+            p.camera_right[0]=1; p.camera_up[1]=1; p.camera_forward[2]=1;
+            Command command; command.value.device=runner.device; command.value.compiler=runner.compiler;
+            impl.configuration = configure(*states[mode], command, p,
+                (id<MTLTexture>)impl.snapshot->depth->texture.get(), MTLPixelFormatRGBA16Float,
+                ui ? MTLPixelFormatRGBA16Float : MTLPixelFormatInvalid, width, 128,
+                FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB, false);
+            assert(impl.configuration);
+            if (!method) {
+                method = class_getInstanceMethod([impl.configuration->factory.get() class], @selector(encodeToCommandBuffer:));
+                actualEncode = method_getImplementation(method);
+                method_setImplementation(method, reinterpret_cast<IMP>(previousControl));
+            }
+            supplyPrevious = mode == 0;
+            std::shared_ptr<const ExecutionLease> lease;
+            runner.encode(prepared, test, nullptr, nullptr, nullptr, &outputs[mode], -1, &lease);
+            if (supplyPrevious) {
+                explicitPrevious = lease->impl_->currentScene->texture;
+                [(id<MTLResidencySet>)explicitResidency.get() endResidency];
+                explicitResidency = {};
+            }
+        }
+        unsigned differsNil = 0, differsCurrent = 0, differsPrevious = 0;
+        for (unsigned y = 0; y < 128; ++y) for (unsigned x = 0; x < width; ++x) {
+            auto i = y*520+x;
+            for(unsigned c=0;c<4;++c) {
+                differsNil += std::memcmp(&outputs[0][i][c], &outputs[1][i][c], sizeof(__fp16)) != 0;
+                if (c < 3) {
+                    differsCurrent += std::fabs(float(outputs[0][i][c])-float(outputs[2][i][c])) > .01f;
+                    if(!previousCopy.empty()) differsPrevious += std::fabs(float(outputs[0][i][c])-float(previousCopy[i][c])) > .01f;
+                }
+            }
+        }
+        const bool interpolated = differsCurrent > 128 && differsPrevious > 128;
+        meaningful += interpolated;
+        if (interpolated) meaningfulMask |= ui ? 8u : camera ? 4u : frame >= 7 ? 2u : 1u;
+        unequal += differsNil != 0;
+        std::printf("frame=%u width=%u render=%u camera=%u ui=%u nilDiff=%u currentControlDiff=%u previousControlDiff=%u\n",
+            frame,width,renderWidth,camera,ui,differsNil,differsCurrent,differsPrevious);
+        previousCopy = outputs[2];
+    }}
+    if(method) method_setImplementation(method, actualEncode);
+    explicitPrevious = {};
+    for(auto& s:states) releaseHudRow(s->hudCounted);
+    std::printf("PREVIOUS_COLOR_RESULT meaningful=%u unequal=%u gpuFrames=%u failures=%u meaningfulMask=%u\n",meaningful,unequal,runner.frames,runner.failures,meaningfulMask);
+    return meaningfulMask == 15 && !unequal && !runner.failures ? 0 : 1;
+}}
+'''
+
+
 NATIVE_CAMERA = NATIVE_JITTER[:NATIVE_JITTER.index("\nint main() {")] + r'''
 #include <cstdlib>
 #include <dlfcn.h>
@@ -3647,6 +3836,9 @@ NATIVE_HISTORY = r'''
 extern "C" void fg_history_begin(void);
 extern "C" int fg_history_prepare(uint64_t, unsigned, float, bool, void*, void*, void*);
 extern "C" int fg_history_generate(uint64_t, unsigned, bool, void*, void*, void*);
+extern "C" id objc_initWeak(id*, id);
+extern "C" id objc_loadWeakRetained(id*);
+extern "C" void objc_destroyWeak(id*);
 
 static JitterRunner* historyRunner;
 static bool historyCompilerAvailable = true;
@@ -3780,7 +3972,7 @@ static void producerHistory(JitterRunner& runner, unsigned route,
     };
     auto generate = [&](unsigned frame) {
         const auto pending = *state->findFrame(frame);
-        const auto history = state->history;
+        const auto history = state->historyConfiguration;
         if (!route && !ahead && !resetCase && frame == 100) {
             yaagl_fsr_fg_dispatch_packet packet{};
             packet.header = {sizeof(packet), YAAGL_FSR_FG_BRIDGE_VERSION,
@@ -3817,7 +4009,7 @@ static void producerHistory(JitterRunner& runner, unsigned route,
                 assert(api(YAAGL_FSR_FG_DISPATCH, &invalid) ==
                     (role == 0 ? Unsupported : Parameter));
                 assert(!recordedHistory && *state->findFrame(frame) == pending &&
-                       state->history.get() == history.get());
+                       state->historyConfiguration == history);
             }
             [nestedView release]; [firstView release];
         }
@@ -3827,14 +4019,14 @@ static void producerHistory(JitterRunner& runner, unsigned route,
             assert(fg_history_generate(frame, route, false,
                 &list, &resources[2], &resources[3]) == Unsupported);
             assert(!recordedHistory && *state->findFrame(frame) == pending &&
-                   state->history.get() == history.get() &&
+                   state->historyConfiguration == history &&
                    state->configurations.size() == configurationCount);
             historyCompilerAvailable = true;
             historyRecordAvailable = false;
             assert(fg_history_generate(frame, route, false,
                 &list, &resources[2], &resources[3]) == Runtime);
             assert(!recordedHistory && *state->findFrame(frame) == pending &&
-                   state->history.get() == history.get());
+                   state->historyConfiguration == history);
             historyRecordAvailable = true;
         }
         if (frame == 101) {
@@ -3859,7 +4051,7 @@ static void producerHistory(JitterRunner& runner, unsigned route,
             [buffer beginCommandBufferWithAllocator:allocator];
             std::shared_ptr<const ExecutionLease> lease;
             assert(!work->encode(buffer, fence, lease) && lease);
-            assert(!pending->produced && state->history.get() == history.get());
+            assert(!pending->produced && state->historyConfiguration == history);
             [buffer endCommandBuffer];
             lease.reset();
             [buffer release]; [fence release]; [allocator release];
@@ -3884,8 +4076,7 @@ static void producerHistory(JitterRunner& runner, unsigned route,
         assert(cameraEncodeCount == 1);
         assert(encodedCameraReset == reset &&
             "older pending producer frame must retain native temporal history");
-        if (!reset)
-            assert(encodedPreviousColor == history->texture.get());
+        assert(encodedPreviousColor == nil);
         assert(state->historyFrame == frame);
         recordedHistory.reset();
     };
@@ -3978,6 +4169,43 @@ static void inputOwnership(JitterRunner& runner) {
     assert(!state->snapshotDepth->idle && !state->snapshotMotion->idle);
 }
 
+static void sharedFactoryCameraReset(JitterRunner& runner) {
+    auto state = std::make_shared<State>();
+    state->creation.display_width = state->creation.display_height = 128;
+    JitterFrame test{.name = "shared factory camera defaults", .frame = 1,
+        .renderWidth = 64, .renderHeight = 64, .jitterX = 0, .jitterY = 0,
+        .cancellationX = 0, .cancellationY = 0, .pixelsX = 4, .pixelsY = -4,
+        .previousValid = false};
+    auto camera = runner.prepare(state, test);
+    auto& p = camera->impl_->snapshot->parameters;
+    p.camera_info_present = 1;
+    p.camera_position[0] = 4;
+    p.camera_right[2] = -1; p.camera_up[1] = 1; p.camera_forward[0] = 1;
+    Command command;
+    command.value.device = runner.device; command.value.compiler = runner.compiler;
+    camera->impl_->configuration = configure(*state, command, p,
+        (id<MTLTexture>)camera->impl_->snapshot->depth->texture.get(),
+        MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 128, 128,
+        FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB, false);
+    assert(camera->impl_->configuration);
+    auto effect = (id<MTLFXFrameInterpolatorBase>)camera->impl_->configuration->factory.get();
+    const auto defaultView = effect.worldToViewMatrix;
+    const auto defaultProjection = effect.viewToClipMatrix;
+    runner.encode(camera, test);
+    assert(effect.worldToViewMatrix.columns[3][2] == -4);
+    test.frame = 2; test.previousValid = true;
+    auto legacy = runner.prepare(state, test);
+    assert(!legacy->impl_->snapshot->parameters.camera_info_present &&
+        legacy->impl_->configuration->factory.get() == effect);
+    runner.encode(legacy, test);
+    const auto view = effect.worldToViewMatrix;
+    const auto projection = effect.viewToClipMatrix;
+    assert(!std::memcmp(&view, &defaultView, sizeof(view)) &&
+        !std::memcmp(&projection, &defaultProjection, sizeof(projection)) &&
+        "camera-less frame inherited shared factory matrices");
+    releaseHudRow(state->hudCounted);
+}
+
 static void temporaryOffConfigurationReuse(JitterRunner& runner) {
     fg_history_begin();
     auto state = std::make_shared<State>();
@@ -4011,9 +4239,13 @@ static void temporaryOffConfigurationReuse(JitterRunner& runner) {
     Method method = class_getInstanceMethod([MTLFXFrameInterpolatorDescriptor class], selector);
     IMP original = method_getImplementation(method);
     __block unsigned creations = 0;
+    id validationWeak = nil;
+    id* weak = &validationWeak;
     IMP observer = imp_implementationWithBlock(^id(id descriptor, id device, id compiler) {
         ++creations;
-        return ((id (*)(id, SEL, id, id))original)(descriptor, selector, device, compiler);
+        id result = ((id (*)(id, SEL, id, id))original)(descriptor, selector, device, compiler);
+        if (creations == 1) objc_initWeak(weak, result);
+        return result;
     });
     method_setImplementation(method, observer);
     @try {
@@ -4021,6 +4253,9 @@ static void temporaryOffConfigurationReuse(JitterRunner& runner) {
         enable(false);
         prepare(1);
         assert(state->providerSelected && !recordedHistory && !state->frameCount);
+        assert(state->configurations.size() == 1 && !state->configurations[0]->factory);
+        assert(!objc_loadWeakRetained(&validationWeak) &&
+            "validation-only native effect still owns GPU resources");
         const auto selectedCreations = creations;
         assert(selectedCreations != 0);
         enable(true);
@@ -4030,6 +4265,20 @@ static void temporaryOffConfigurationReuse(JitterRunner& runner) {
         completeHistoryPrepare(runner);
         assert(fg_history_generate(2, 0, false, &list, &resources[2], &resources[3]) == Ok);
         const auto staleGeneration = recordedHistory;
+        const auto originalConfiguration = staleGeneration->impl_->configuration;
+        Command command;
+        command.value.device = runner.device;
+        command.value.compiler = runner.compiler;
+        auto interpreted = staleGeneration->impl_->snapshot->parameters;
+        interpreted.camera_info_present = 1;
+        const auto alternate = configure(*state, command, interpreted,
+            (id<MTLTexture>)depth.get(), MTLPixelFormatRGBA8Unorm,
+            MTLPixelFormatInvalid, 128, 128,
+            FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ, false);
+        assert(alternate && alternate->factory.get() == originalConfiguration->factory.get());
+        assert(!sameConfiguration(*alternate, *originalConfiguration));
+        assert(creations == selectedCreations + 1 &&
+            "source interpretation duplicated an identical native descriptor");
         JitterFrame test{.name = "temporary OFF configuration reuse", .frame = 2,
             .renderWidth = 64, .renderHeight = 32, .jitterX = 0, .jitterY = -.25f,
             .cancellationX = 0, .cancellationY = 0, .pixelsX = 0, .pixelsY = 0,
@@ -4045,7 +4294,7 @@ static void temporaryOffConfigurationReuse(JitterRunner& runner) {
             const auto epoch = state->generationEpoch;
             enable(false);
             assert(state->generationEpoch == epoch + 1 && !state->frameCount &&
-                !state->history && !state->hasPreparedJitter);
+                !state->historyConfiguration && !state->hasPreparedJitter);
             // OFF must not invalidate the recorded producer's resources.
             completeHistoryPrepare(runner);
             assert(creations == warmedCreations &&
@@ -4064,11 +4313,15 @@ static void temporaryOffConfigurationReuse(JitterRunner& runner) {
             recordedHistory.reset();
             assert(creations == warmedCreations);
         }
-        const auto currentHistory = state->history;
+        // Different source interpretations can share the same native effect.
+        // A queued stale interpretation must invalidate that effect's history too.
+        auto staleImpl = std::make_shared<PreparedFrame::Impl>(*staleGeneration->impl_);
+        staleImpl->configuration = alternate;
+        auto staleInterpretation = std::shared_ptr<PreparedFrame>(new PreparedFrame(staleImpl));
         test.frame = 2;
         test.previousValid = false;
-        runner.encode(std::const_pointer_cast<PreparedFrame>(staleGeneration), test);
-        assert(state->history == currentHistory && state->historyFrame == 68);
+        runner.encode(staleInterpretation, test);
+        assert(!state->historyConfiguration && state->historyFrame == 68);
         // A stale command still encodes against the cached native object. The
         // next current frame must reset its internal history, then continue.
         for (std::uint64_t frame : {69, 70}) {
@@ -4091,6 +4344,7 @@ static void temporaryOffConfigurationReuse(JitterRunner& runner) {
         std::fprintf(stderr, "FG OFF reuse: 64 cycles, %u native creations, reset/resume passed\n",
             creations);
     } @finally {
+        objc_destroyWeak(&validationWeak);
         method_setImplementation(method, original);
         imp_removeBlock(observer);
     }
@@ -4333,14 +4587,14 @@ static void rejectedPrepareRetry(JitterRunner& runner, bool rejectedReset) {
     runner.encode(std::const_pointer_cast<PreparedFrame>(recordedHistory), first);
     assert(encodedCameraReset && state->historyFrame == 11);
     recordedHistory.reset();
-    const auto history = state->history;
+    const auto history = state->historyConfiguration;
 
     historyRecordAvailable = false;
     assert(fg_history_prepare(12, 64, .5f, rejectedReset,
         &list, &resources[0], &resources[1]) == Runtime);
     historyRecordAvailable = true;
     assert(!recordedHistory && !state->findFrame(12) && state->frameCount == 0);
-    assert(state->history.get() == history.get() && state->historyFrame == 11);
+    assert(state->historyConfiguration == history && state->historyFrame == 11);
 
     assert(fg_history_prepare(12, 64, -.5f, false,
         &list, &resources[0], &resources[1]) == Ok);
@@ -4355,7 +4609,7 @@ static void rejectedPrepareRetry(JitterRunner& runner, bool rejectedReset) {
         .cancellationX = .75f, .cancellationY = 0, .pixelsX = -1.5f, .pixelsY = 0
     };
     runner.encode(std::const_pointer_cast<PreparedFrame>(recordedHistory), retry);
-    assert(!encodedCameraReset && encodedPreviousColor == history->texture.get());
+    assert(!encodedCameraReset && encodedPreviousColor == nil);
     assert(state->historyFrame == 12);
     recordedHistory.reset();
     yaagl_fsr_fg_destroy_packet destroy{};
@@ -4373,6 +4627,7 @@ int main() {
         historyVtable[7] = reinterpret_cast<void*>(&historyGetDevice);
         historyVtable[43] = reinterpret_cast<void*>(&historyLuid);
         historyVtable[26] = reinterpret_cast<void*>(&historyBarrier);
+        sharedFactoryCameraReset(runner);
         temporaryOffConfigurationReuse(runner);
         inputOwnership(runner);
         pendingFrameMetadata(runner);
@@ -4611,6 +4866,23 @@ int main() {
 
 
 class FrameGenerationNormalizationTest(unittest.TestCase):
+    def test_native_previous_color(self):
+        native = ROOT / "d3dmetal-sidecar"
+        with tempfile.TemporaryDirectory(prefix="yaagl-fg-previous-") as directory:
+            directory = pathlib.Path(directory)
+            source = directory / "fg-previous.mm"
+            binary = directory / "fg-previous"
+            source.write_text(NATIVE_PREVIOUS)
+            subprocess.run(("node", str(ROOT / "scripts/build-fsr-kernels.mjs"),
+                            str(directory)), check=True)
+            subprocess.run(("xcrun", "clang++", "-arch", "x86_64", "-O2", "-std=c++20", "-fno-objc-arc",
+                            "-I", str(native), "-I", str(directory), str(source),
+                            *(str(native / file) for file in ("metalfx-backend.mm",
+                              "d3dmetal-transport.mm")),
+                            "-framework", "Foundation", "-framework", "Metal",
+                            "-framework", "MetalFX", "-Wl,-adhoc_codesign", "-o", str(binary)), check=True)
+            subprocess.run((str(binary),), check=True)
+
     def test_native_fused_preprocessing(self):
         native = ROOT / "d3dmetal-sidecar"
         with tempfile.TemporaryDirectory(prefix="yaagl-fg-fusion-") as directory:

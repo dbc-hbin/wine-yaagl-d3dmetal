@@ -91,6 +91,30 @@ struct Pipeline {
     void* device;
     std::uint32_t rootId;
 };
+struct Ready {
+    void* native = nullptr;
+    Key key{};
+    std::shared_ptr<State> state;
+    std::uint64_t revision = 0;
+    void* pipeline = nullptr;
+
+    bool matches(void* owner, Key requested) {
+        if (native != owner || !state || !state->matchesRevision(revision)) return false;
+        if (key != requested) {
+            void* compiled = nullptr;
+            const auto current = state->readyRevision(requested, &compiled);
+            if (!current) return false;
+            key = requested;
+            revision = current;
+            pipeline = compiled;
+        }
+        return pipeline != nullptr;
+    }
+};
+Ready& readyTicket() {
+    static thread_local Ready ticket;
+    return ticket;
+}
 struct Root {
     bool safe;
     void* device;
@@ -160,9 +184,20 @@ void* getRenderPipeline(void* native, std::uint32_t flags, std::uint64_t formats
         return nullptr;
     }
     if (enabled) {
+        auto& ready = readyTicket();
+        const Key key{flags, formats};
+        if (ready.matches(native, key)) {
+            recordSynchronous(native);
+            return ready.pipeline;
+        }
         if (auto state = stateFor(native)) {
             recordSynchronous(native);
-            return state->request({flags, formats}, false).pipeline;
+            const auto result = state->request(key, false);
+            if (result.status == Status::Ready) {
+                if (const auto revision = state->readyRevision(key))
+                    ready = {native, key, state, revision, result.pipeline};
+            }
+            return result.pipeline;
         }
     }
     return reinterpret_cast<Getter>(original.getRenderPipelineState)(native, flags, formats);
@@ -322,37 +357,9 @@ id targetHistory(id texture, const void* key, bool observe, Create create) {
 
 template<class History, class Key, std::size_t N>
 bool useTargets(const std::array<std::pair<History*, Key>, N>& targets, std::size_t count,
-                bool observe) {
+                bool observe, std::array<std::uint64_t, N>* revisions = nullptr,
+                std::uint64_t* observedFrame = nullptr) {
     if (!count) return false;
-    struct Observation {
-        std::uint64_t identity = 0;
-        Key key{};
-        std::uint64_t revision = 0;
-    };
-    struct Observed {
-        std::array<Observation, N> entries{};
-        std::size_t count = 0;
-        std::uint64_t frame = 0;
-    };
-    static thread_local Observed observed;
-    auto frame = runtime().frame.load();
-    if (observe && observed.count == count && observed.frame == frame) {
-        bool unchanged = true;
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto* owner = targets[i].first;
-            const auto& entry = observed.entries[i];
-            if (!owner || owner->history.identity() != entry.identity ||
-                targets[i].second != entry.key ||
-                owner->history.observationRevision() != entry.revision) {
-                unchanged = false;
-                break;
-            }
-        }
-        // Tickets only describe completed observations, never eligibility.
-        // Unique history identities prevent reuse even if an address and its
-        // initial revision match a destroyed texture's last observation.
-        if (unchanged) return true;
-    }
     std::array<History*, N> owners{};
     for (std::size_t i = 0; i < count; ++i) {
         if (!targets[i].first) return false;
@@ -367,37 +374,77 @@ bool useTargets(const std::array<std::pair<History*, Key>, N>& targets, std::siz
     // Preserve a single multi-attachment decision without serializing unrelated
     // textures. Never acquire the runtime/creation mutex while holding these
     // ordered history locks.
-    frame = runtime().frame.load();
+    const auto frame = runtime().frame.load();
     bool recurrent = true;
     if (!observe) {
         for (std::size_t i = 0; i < count; ++i)
             if (!targets[i].first->history.use(targets[i].second, frame, false)) recurrent = false;
     }
     if (observe) {
-        observed.count = 0;
         for (std::size_t i = 0; i < count; ++i) {
             auto& history = targets[i].first->history;
             history.use(targets[i].second, frame, true);
-            observed.entries[i] = {history.identity(), targets[i].second,
-                                   history.observationRevision()};
+            if (revisions) (*revisions)[i] = history.observationRevision();
         }
         // A later subresource observation can reset an earlier entry of the
         // same history. Its earlier ticket must then miss, not inherit the
         // final revision of that reset history.
-        observed.frame = frame;
-        observed.count = count;
+        if (observedFrame) *observedFrame = frame;
     }
     return recurrent;
 }
 
-// Associations remain the lifetime boundary; no texture address/history pair
-// survives a draw. Each texture retains the same bounded subresource history.
+template<class History, class Key, std::size_t N, class Create>
+bool useTextureTargets(const std::array<std::pair<id, Key>, N>& targets, std::size_t count,
+                       bool observe, const void* association, Create create) {
+    if (!count) return false;
+    struct Observation {
+        id texture = nil; // Borrowed; the token detects destruction/address reuse.
+        Key key{};
+        std::shared_ptr<std::atomic<std::uint64_t>> token;
+    };
+    struct Observed {
+        std::array<Observation, N> entries{};
+        std::array<std::uint64_t, N> revisions{};
+        std::size_t count = 0;
+        std::uint64_t frame = 0;
+    };
+    static thread_local Observed observed;
+    if (observe && observed.count == count && observed.frame == runtime().frame.load()) {
+        bool unchanged = true;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& entry = observed.entries[i];
+            if (targets[i].first != entry.texture || targets[i].second != entry.key ||
+                entry.token->load(std::memory_order_acquire) != observed.revisions[i]) {
+                unchanged = false;
+                break;
+            }
+        }
+        // No association lookup or history dereference until the lifetime and
+        // completed observation tickets have been checked.
+        if (unchanged) return true;
+    }
+    std::array<std::pair<History*, Key>, N> histories{};
+    for (std::size_t i = 0; i < count; ++i) {
+        auto* history = static_cast<History*>(targetHistory(targets[i].first, association, observe, create));
+        histories[i] = {history, targets[i].second};
+        if (observe && history)
+            observed.entries[i] = {targets[i].first, targets[i].second, history->history.observationToken()};
+    }
+    observed.count = 0;
+    const bool result = useTargets(histories, count, observe, &observed.revisions, &observed.frame);
+    if (observe && result) observed.count = count;
+    return result;
+}
+
+// Texture associations own histories. The observation memo retains only small
+// invalidation tokens, so neither textures nor their histories outlive that boundary.
 struct DX12Attachments {
-    std::array<std::pair<YAAGLAsyncTargetHistory*, std::uint64_t>, 8 + 2> entries{};
+    std::array<std::pair<id, std::uint64_t>, 8 + 2> entries{};
     std::size_t count = 0;
 };
 
-DX12Attachments collectTargets(void* list, bool observe) {
+DX12Attachments collectTargets(void* list) {
     DX12Attachments result;
     const auto count = field<std::uint32_t>(list, 0x3f4);
     if (count > 8) return result;
@@ -407,10 +454,7 @@ DX12Attachments collectTargets(void* list, bool observe) {
         const auto mip = field<std::uint32_t>(list, offset + 8);
         const auto slice = field<std::uint32_t>(list, offset + 12);
         const auto key = (std::uint64_t(mip) << 32) | slice;
-        auto* history = static_cast<YAAGLAsyncTargetHistory*>(
-            targetHistory(texture, &historyKey, observe,
-                          [] { return [[YAAGLAsyncTargetHistory alloc] init]; }));
-        result.entries[result.count++] = {history, key};
+        result.entries[result.count++] = {texture, key};
     };
     for (std::uint32_t i = 0; i < count; ++i) visit(0x1d0 + i * 0x38);
     visit(0x390);
@@ -419,8 +463,9 @@ DX12Attachments collectTargets(void* list, bool observe) {
 }
 
 bool targets(void* list, bool observe) {
-    const auto attachments = collectTargets(list, observe);
-    return useTargets(attachments.entries, attachments.count, observe);
+    const auto attachments = collectTargets(list);
+    return useTextureTargets<YAAGLAsyncTargetHistory>(attachments.entries, attachments.count, observe,
+        &historyKey, [] { return [[YAAGLAsyncTargetHistory alloc] init]; });
 }
 
 Key dynamicKey(void* list, void* native) {
@@ -447,18 +492,11 @@ bool skipDraw(void* list) {
     std::shared_ptr<State> state;
     Key key{};
     bool eligible = false;
-    struct Ready {
-        void* native = nullptr;
-        Key key{};
-        std::shared_ptr<State> state;
-        std::uint64_t revision = 0;
-    };
-    static thread_local Ready ready;
+    auto& ready = readyTicket();
     const bool validKey = field<std::uint32_t>(list, 0x3f4) <= 8;
     if (validKey) {
         key = dynamicKey(list, native);
-        if (ready.native == native && ready.key == key && ready.state &&
-            ready.state->matchesRevision(ready.revision)) return false;
+        if (ready.matches(native, key)) return false;
     }
     {
         auto& rt = runtime();
@@ -469,10 +507,11 @@ bool skipDraw(void* list) {
         // compilation or waiting may run while the runtime mutex is held.
         state = pipeline->second.state;
         if (validKey) {
-            if (const auto revision = state->readyRevision(key)) {
+            void* compiled = nullptr;
+            if (const auto revision = state->readyRevision(key, &compiled)) {
                 // Only positive registry-backed readiness is cached. stop()
                 // invalidates it before native destruction/address reuse.
-                ready = {native, key, state, revision};
+                ready = {native, key, state, revision, compiled};
                 return false;
             }
         }
@@ -549,17 +588,15 @@ DX11Attachments dx11Attachments(void* context) {
 // Native descriptor resolution happens under the context lock, before taking
 // the runtime mutex. Histories are attached to the returned Metal texture views.
 bool dx11Targets(const DX11Attachments& attachments, bool observe) {
-    std::array<std::pair<YAAGLDX11TargetHistory*, decltype(DX11Attachment::subresource)>,
+    std::array<std::pair<id, decltype(DX11Attachment::subresource)>,
                std::tuple_size_v<DX11Attachments>> entries{};
     std::size_t used = 0;
     for (const auto& attachment : attachments) {
         if (!attachment.texture) continue;
-        auto* history = static_cast<YAAGLDX11TargetHistory*>(
-            targetHistory(attachment.texture, &dx11HistoryKey, observe,
-                          [] { return [[YAAGLDX11TargetHistory alloc] init]; }));
-        entries[used++] = {history, attachment.subresource};
+        entries[used++] = {attachment.texture, attachment.subresource};
     }
-    return useTargets(entries, used, observe);
+    return useTextureTargets<YAAGLDX11TargetHistory>(entries, used, observe,
+        &dx11HistoryKey, [] { return [[YAAGLDX11TargetHistory alloc] init]; });
 }
 
 bool dx11SkipDraw(void* context, const DX11Attachments& attachments) {

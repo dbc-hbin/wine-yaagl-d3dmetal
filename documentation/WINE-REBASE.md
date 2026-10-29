@@ -152,7 +152,7 @@ Async draw eligibility releases the registry mutex before acquiring texture-hist
 
 Async hook initialization uses named `Hooks` fields; the bridge must still preserve the dispatch order in `layout.json`. The DX12 safety fixture keeps cold compilation queued explicitly and checks direct/indexed draw admission without relying on compiler timing.
 
-Pending DX12 draws collect attachment histories and subresource keys once and reuse that draw-local batch for observation only after the request returns pending. Do not retain those raw history owners across draws or observe an ineligible target before the request decision. Keep ready-cache hits ahead of root/list classification.
+Pending DX12 draws collect attachment histories and subresource keys once and reuse that draw-local batch for observation only after the request returns pending. Do not retain those raw history owners across draws or observe an ineligible target before the request decision. Keep ready-cache hits ahead of root/list classification, and keep the same-epoch observation memo ahead of associated-object lookup; its entries must hold history lifetime tokens and revisions, never raw texture or history addresses. Owner ready records stay single exact-key publications invalidated by owner revision; a multi-entry or linear completed-key cache measured slower.
 
 ### Media, audio, devices, networking and resources
 

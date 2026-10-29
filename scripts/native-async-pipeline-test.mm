@@ -453,6 +453,12 @@ int main() {
     keyed.request({2, 0x100000000ULL}, false);
     keyed.request({1, 0x100000000ULL}, false);
     assert(variants == 3);
+    for (const Key variant : {Key{1, 0x100000000ULL}, Key{1, 0x200000000ULL}, Key{2, 0x100000000ULL}}) {
+        void* published = nullptr;
+        assert(keyed.readyRevision(variant, &published) && published == &nativePipeline);
+    }
+    assert(!keyed.readyRevision({2, 0x200000000ULL}));
+    assert(!keyed.readyRevision({1, 0x300000000ULL}));
     keyed.stop();
     keyed.wait();
 
@@ -674,12 +680,17 @@ int main() {
         put(0x1d0, texture);
         put(0x3f4, std::uint32_t{1});
         put(0xe48, &root);
+        std::array<int, 5> dynamicPipelines{};
         auto warm = std::make_shared<State>(
-            [&](Key) -> void* { return &nativePipeline; }, [](std::function<void()> job) { job(); });
+            [&](Key key) -> void* {
+                return key.formats == 0x46 ? &nativePipeline : &dynamicPipelines[(key.formats >> 8) - 1];
+            }, [](std::function<void()> job) { job(); });
         std::function<void()> compileCold;
         auto cold = std::make_shared<State>([&](Key) -> void* { return &nativePipeline; },
             [&](std::function<void()> job) { compileCold = std::move(job); });
         warm->request({2, 0x46}, false);
+        for (unsigned i = 0; i < dynamicPipelines.size(); ++i)
+            warm->request({2, 0x46 | (std::uint64_t(i + 1) << 8)}, false);
         cold->request({2, 0x46}, true);
         rt.pipelines.emplace(warmPSO.data(), Pipeline{warm, &device, 1});
         rt.pipelines.emplace(coldPSO.data(), Pipeline{cold, &device, 1});
@@ -695,11 +706,17 @@ int main() {
         auto primedSignal = primed.get_future();
         auto proceedSignal = proceed.get_future();
         const auto emittedBefore = dx12Emitted.load();
+        const auto synchronousBefore = rt.synchronous.load();
         auto warmDraws = std::async(std::launch::async, [&] {
             draw(list.data(), 3, 1, 0, 0);
+            assert(getRenderPipeline(warmPSO.data(), 2, 0x46) == &nativePipeline);
             primed.set_value();
             proceedSignal.wait();
-            for (unsigned i = 0; i < 5; ++i) draw(list.data(), 3, 1, 0, 0);
+            for (unsigned i = 0; i < 5; ++i) {
+                draw(list.data(), 3, 1, 0, 0);
+                assert(getRenderPipeline(warmPSO.data(), 2, 0x46 | (std::uint64_t(i + 1) << 8)) ==
+                       &dynamicPipelines[i]);
+            }
         });
         ready(primedSignal);
         primedSignal.get();
@@ -710,10 +727,12 @@ int main() {
             warmDraws.get();
         }
         assert(dx12Emitted == emittedBefore + 6);
+        assert(rt.synchronous == synchronousBefore + 6);
 
         graphicsDestroy(warmPSO.data());
         std::function<void()> compileReplacement;
-        auto replacement = std::make_shared<State>([&](Key) -> void* { return &nativePipeline; },
+        int replacementPipeline;
+        auto replacement = std::make_shared<State>([&](Key) -> void* { return &replacementPipeline; },
             [&](std::function<void()> job) { compileReplacement = std::move(job); });
         replacement->request({2, 0x46}, true);
         rt.pipelines.emplace(warmPSO.data(), Pipeline{replacement, &device, 1});
@@ -721,6 +740,7 @@ int main() {
         assert(skipDraw(list.data()));
         compileReplacement();
         assert(!skipDraw(list.data()));
+        assert(getRenderPipeline(warmPSO.data(), 2, 0x46) == &replacementPipeline);
         graphicsDestroy(warmPSO.data());
         put(0x100, coldPSO.data());
         // Ready draws must still establish history for a later cold owner.
@@ -890,12 +910,13 @@ int main() {
         std::array<std::pair<Owner*, std::uint64_t>, 1> entry{{{owner, 0}}};
         runtime().frame = 50;
         assert(useTargets(entry, entry.size(), true));
-        const auto oldIdentity = owner->history.identity();
+        const auto oldToken = owner->history.observationToken();
         const auto oldRevision = owner->history.observationRevision();
         owner->~Owner();
+        assert(oldToken->load() == 0);
         owner = new (storage.data()) Owner;
         entry[0].first = owner;
-        assert(owner->history.identity() != oldIdentity);
+        assert(owner->history.observationToken() != oldToken);
         {
             std::lock_guard lock(owner->mutex);
             owner->history.use(1, 50, true);
@@ -926,6 +947,63 @@ int main() {
             assert(useTargets(pair, pair.size(), true));
         }
         assert(useTargets(pair, pair.size(), false));
+    }
+
+    @autoreleasepool {
+        auto& rt = runtime();
+        std::array<std::uint8_t, 0x400> list{};
+        auto texture = [[NSObject alloc] init];
+        const std::uint32_t count = 2;
+        std::memcpy(list.data() + 0x3f4, &count, sizeof(count));
+        std::memcpy(list.data() + 0x1d0, &texture, sizeof(texture));
+        std::memcpy(list.data() + 0x208, &texture, sizeof(texture));
+        const std::uint32_t secondMip = 1;
+        std::memcpy(list.data() + 0x210, &secondMip, sizeof(secondMip));
+        rt.frame = 70;
+        auto* history = static_cast<YAAGLAsyncTargetHistory*>(
+            targetHistory(texture, &historyKey, true,
+                          [] { return [[YAAGLAsyncTargetHistory alloc] init]; }));
+        const auto token = history->history.observationToken();
+        {
+            std::lock_guard lock(history->mutex);
+            for (std::uint64_t mip = 2; mip < 65; ++mip)
+                history->history.use(mip << 32, 70, true);
+        }
+        // Repeated attachments of one texture capture their individual revisions:
+        // the second insertion can reset capacity and discard the first.
+        assert(targets(list.data(), true));
+        assert(targets(list.data(), true));
+        for (std::uint64_t frame = 71; frame <= 74; ++frame) {
+            rt.frame = frame;
+            assert(targets(list.data(), true));
+        }
+        assert(targets(list.data(), false));
+        assert(targets(list.data(), true));
+        // Keep the exact same texture address and epoch, but retire its history.
+        // A retained memo token must not retain the history or validate its successor.
+        objc_setAssociatedObject(texture, &historyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        assert(token->load() == 0);
+        assert(targets(list.data(), true));
+        assert(!targets(list.data(), false));
+        history = static_cast<YAAGLAsyncTargetHistory*>(objc_getAssociatedObject(texture, &historyKey));
+        const auto successor = history->history.observationToken();
+        assert(successor != token && successor->load() != 0);
+        assert(targets(list.data(), true));
+        [texture release];
+        assert(successor->load() == 0); // The memo does not extend texture ownership.
+
+        texture = [[NSObject alloc] init];
+        DX11Attachments attachments{};
+        attachments[0].texture = texture;
+        assert(dx11Targets(attachments, true));
+        auto* dx11 = static_cast<YAAGLDX11TargetHistory*>(
+            objc_getAssociatedObject(texture, &dx11HistoryKey));
+        const auto dx11Token = dx11->history.observationToken();
+        objc_setAssociatedObject(texture, &dx11HistoryKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        assert(dx11Token->load() == 0);
+        assert(dx11Targets(attachments, true));
+        assert(!dx11Targets(attachments, false));
+        [texture release];
     }
 
     @autoreleasepool {

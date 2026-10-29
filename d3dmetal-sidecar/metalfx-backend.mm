@@ -663,9 +663,16 @@ struct Feature::Impl {
         for (auto& resources : displaced) returnResources(resources);
     }
 
-    // Pools only hold GPU-completed resources; active leases are untouched.
+    // Drop cache ownership, never the generations captured by frames or leases.
+    // A subsequent prepare starts fresh history; retained frames may still replay.
     void markDormant() noexcept {
-        dormant.store(true);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            dormant.store(true);
+            currentGeneration.reset();
+            for (auto& generation : generations) generation.reset();
+            nextGenerationSlot = 0;
+        }
         std::array<ExecutionResources, 2> bundles;
         std::array<id, 2> residencies{};
         decltype(idleArgumentTables) argumentTables{}, fsrArgumentTables{};

@@ -86,8 +86,9 @@ public:
         const FrameOperations& operations = {}) noexcept;
 
     // Called when the owner drops the feature. Recorded frames may still prepare
-    // their encode and replay, but idle scratch is drained now and later
-    // GPU-completion returns are released instead of pooled.
+    // their encode and replay with their captured scaler generation. Cached
+    // generations and idle scratch are drained; a new prepare rebuilds scaler
+    // history, and later GPU-completion returns are released instead of pooled.
     void markDormant() noexcept;
 
 private:

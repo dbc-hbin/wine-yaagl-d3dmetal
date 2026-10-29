@@ -220,7 +220,7 @@ FG_PROLOGUE = COMMON + r'''
 static const char automatic_provider_name[] = "automatic";
 static const char metalfx_provider_name[] = "metalfx";
 enum context_mode { CONTEXT_NATIVE, MODE_PENDING, CONTEXT_METALFX, CONTEXT_SWAPCHAIN };
-struct fg_context { LONG mode; ffxContext original; uint64_t translated; };
+struct fg_context { LONG mode; SRWLOCK original_lock; ffxContext original; uint64_t translated; };
 struct native_api { ffxReturnCode_t (*query)(ffxContext *, ffxQueryDescHeader *); };
 static struct native_api native;
 static struct fg_context ctx;

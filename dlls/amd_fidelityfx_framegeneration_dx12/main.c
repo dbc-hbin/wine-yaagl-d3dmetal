@@ -115,6 +115,7 @@ struct native_api
     ffxReturnCode_t (*query)(ffxContext *, ffxQueryDescHeader *);
     ffxReturnCode_t (*dispatch)(ffxContext *, const ffxDispatchDescHeader *);
     FfxApiPresentCallbackFunc default_present;
+    BOOL source_lifetime;
 };
 
 typedef ffxReturnCode_t (FG_METHOD *native_swapchain_create_func)(
@@ -189,11 +190,13 @@ struct fg_context
     LONG mode;
 
     ffxContext original;
+    BOOL original_source;
     uint64_t translated;
     uint64_t present_source;
     IUnknown *device;
 
     SRWLOCK configure_lock;
+    SRWLOCK original_lock;
     CRITICAL_SECTION dispatch_lock;
 
     LONG references;
@@ -406,6 +409,7 @@ static BOOL CALLBACK initialize_native(INIT_ONCE *once, void *parameter, void **
             free(path);
             return FALSE;
         }
+        api.source_lifetime = installed == YAAGL_FSR3_INSTALL_OK;
     }
     free(path);
     api.default_present = native_default_present(module);
@@ -1382,10 +1386,30 @@ static ffxReturnCode_t dispatch_context(struct fg_context *context,
             else if (result == FFX_API_RETURN_OK)
             {
                 InterlockedExchange(&context->mode, CONTEXT_METALFX);
+                /* Drain queries that observed the old provider before touching
+                 * its effect. Destruction may invoke app debug callbacks, so
+                 * never hold this lock while retiring the original. */
+                AcquireSRWLockExclusive(&context->original_lock);
+                ReleaseSRWLockExclusive(&context->original_lock);
+                if (context->original_source)
+                {
+                    struct yaagl_fsr3_retire_desc retire = {0};
+                    ffxReturnCode_t retired;
+                    retire.header.type = YAAGL_FSR3_CONFIGURE_RETIRE;
+                    retire.allocation = context_allocator(context);
+                    retire.message = context->message;
+                    retire.debug_level = context->debug_level;
+                    retired = native.configure(&context->original, &retire.header);
+                    /* Allocation refusal leaves the original effect intact for
+                     * normal destruction without changing Prepare's result. */
+                    if (retired != FFX_API_RETURN_ERROR_MEMORY)
+                        result = retired;
+                }
                 if (context->native_config_valid)
                 {
                     struct ffxConfigureDescFrameGeneration config = context->native_config;
-                    result = configure_frame_generation(context, &config);
+                    ffxReturnCode_t configured = configure_frame_generation(context, &config);
+                    if (result == FFX_API_RETURN_OK) result = configured;
                 }
             }
             ReleaseSRWLockExclusive(&context->configure_lock);
@@ -2028,6 +2052,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext *output,
         context->custom_allocation = TRUE;
     }
     InitializeSRWLock(&context->configure_lock);
+    InitializeSRWLock(&context->original_lock);
     InitializeCriticalSection(&context->dispatch_lock);
     context->references = 1;
     context->present_source = InterlockedIncrement64(&next_present_source);
@@ -2060,6 +2085,14 @@ ffxReturnCode_t ffxCreateContext(ffxContext *output,
         result = create_original(context, desc, override, callbacks);
         if (result == FFX_API_RETURN_OK && !context->original)
             result = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+        if (result == FFX_API_RETURN_OK && !native_only && native.source_lifetime)
+        {
+            struct ffxQueryGetProviderVersion selected = {0};
+            selected.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+            context->original_source =
+                native.query(&context->original, &selected.header) == FFX_API_RETURN_OK &&
+                selected.versionId == YAAGL_FSR3_PROVIDER_ID;
+        }
         if (result == FFX_API_RETURN_OK && !native_only)
         {
             result = select_translation(context, fg, backend);
@@ -2186,6 +2219,7 @@ static ffxReturnCode_t configure_debug(ffxContext *handle,
     if (handle && !(context = acquire_context(handle)))
         return FFX_API_RETURN_ERROR_PARAMETER;
 
+    if (context) AcquireSRWLockExclusive(&context->configure_lock);
     if (have_native())
         result = native.configure(context ? &context->original : NULL, &debug->header);
     if (result == FFX_API_RETURN_OK)
@@ -2203,6 +2237,7 @@ static ffxReturnCode_t configure_debug(ffxContext *handle,
         }
         ReleaseSRWLockExclusive(&debug_lock);
     }
+    if (context) ReleaseSRWLockExclusive(&context->configure_lock);
 
     if (context) release_context(context);
     return result;
@@ -2333,6 +2368,7 @@ ffxReturnCode_t ffxQuery(ffxContext *handle, ffxQueryDescHeader *desc)
 {
     struct FfxApiEffectMemoryUsage *memory_output = NULL;
     struct fg_context *context;
+    enum context_mode mode;
     ffxReturnCode_t result;
 
     if (!desc) return FFX_API_RETURN_ERROR_PARAMETER;
@@ -2367,7 +2403,11 @@ ffxReturnCode_t ffxQuery(ffxContext *handle, ffxQueryDescHeader *desc)
     context = acquire_context(handle);
     if (!context) return FFX_API_RETURN_ERROR_PARAMETER;
 
-    if (context_mode(context) != CONTEXT_METALFX && context_mode(context) != MODE_PENDING)
+    /* Configuration can wait on callbacks which query either this context or
+     * another one. Only synchronize original-effect access, never that wait. */
+    AcquireSRWLockShared(&context->original_lock);
+    mode = context_mode(context);
+    if (mode != CONTEXT_METALFX && mode != MODE_PENDING)
     {
         /*
          * Always unwrap context queries, including provider-version queries.
@@ -2382,9 +2422,9 @@ ffxReturnCode_t ffxQuery(ffxContext *handle, ffxQueryDescHeader *desc)
             result = FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
         else
         {
-            query->versionId = context_mode(context) == MODE_PENDING ?
+            query->versionId = mode == MODE_PENDING ?
                 AUTOMATIC_PROVIDER_ID : METALFX_PROVIDER_ID;
-            query->versionName = context_mode(context) == MODE_PENDING ?
+            query->versionName = mode == MODE_PENDING ?
                 automatic_provider_name : metalfx_provider_name;
             result = FFX_API_RETURN_OK;
         }
@@ -2404,6 +2444,7 @@ ffxReturnCode_t ffxQuery(ffxContext *handle, ffxQueryDescHeader *desc)
     if (memory_output && result != FFX_API_RETURN_OK)
         memset(memory_output, 0, sizeof(*memory_output));
 
+    ReleaseSRWLockShared(&context->original_lock);
     release_context(context);
     return result;
 }
