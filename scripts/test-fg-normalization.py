@@ -1505,6 +1505,7 @@ struct JitterFrame {
     bool prepareReset = false, dispatchReset = false;
     bool previousValid = true;
     unsigned outputWidth = 128;
+    unsigned outputHeight = 128;
     MTLPixelFormat depthFormat = MTLPixelFormatR32Float;
 };
 
@@ -1609,7 +1610,7 @@ struct JitterRunner {
         }
         auto configuration = configure(*state, command, p,
             (id<MTLTexture>)snapshot->depth->texture.get(), MTLPixelFormatRGBA16Float,
-            MTLPixelFormatInvalid, test.outputWidth, 128,
+            MTLPixelFormatInvalid, test.outputWidth, test.outputHeight,
             FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB, false);
         assert(configuration);
         // Exercise production history capture with raw public jitter and sizes.
@@ -1644,7 +1645,9 @@ struct JitterRunner {
                 const std::vector<float>* expectedDepth = nullptr,
                 std::vector<std::array<__fp16, 4>>* capturedOutput = nullptr,
                 int expectedDisable = -1,
-                std::shared_ptr<const ExecutionLease>* retainedExecution = nullptr) {
+                std::shared_ptr<const ExecutionLease>* retainedExecution = nullptr,
+                std::vector<std::array<std::uint16_t, 2>>* capturedMotionBits = nullptr,
+                std::vector<std::uint32_t>* capturedDepthBits = nullptr) {
         auto allocator = [device newCommandAllocator];
         auto buffer = [device newCommandBuffer];
         auto fence = [device newFence];
@@ -1691,13 +1694,13 @@ struct JitterRunner {
                 auto candidate = (id<MTLTexture>)object.get();
                 if (candidate.pixelFormat == MTLPixelFormatRG16Float &&
                     (candidate.usage & MTLTextureUsageShaderWrite) &&
-                    candidate.width == test.outputWidth && candidate.height == 128) {
+                    candidate.width == test.outputWidth && candidate.height == test.outputHeight) {
                     motion = candidate; ++textureCount;
                 }
                 if ((candidate.pixelFormat == MTLPixelFormatR32Float ||
                      candidate.pixelFormat == MTLPixelFormatR16Float) &&
                     (candidate.usage & MTLTextureUsageShaderWrite) &&
-                    candidate.width == test.outputWidth && candidate.height == 128)
+                    candidate.width == test.outputWidth && candidate.height == test.outputHeight)
                     depth = candidate;
             }
         }
@@ -1709,9 +1712,14 @@ struct JitterRunner {
         const NSUInteger pixelBytes = sizeof(std::array<std::uint16_t, 2>);
         const NSUInteger rowBytes =
             (motion.width * pixelBytes + alignment - 1) / alignment * alignment;
-        if (expectedMotion) assert(expectedMotion->size() == test.outputWidth * 128);
-        if (expectedDepth) assert(depth && expectedDepth->size() == test.outputWidth * 128);
-        auto readback = [device newBufferWithLength:rowBytes * 128 * (expectedDepth ? 2 : 1)
+        const bool readDepth = expectedDepth || capturedDepthBits;
+        const auto pixelCount = test.outputWidth * test.outputHeight;
+        const auto dataBytes = rowBytes * test.outputHeight;
+        if (expectedMotion) assert(expectedMotion->size() == pixelCount);
+        if (expectedDepth) assert(depth && expectedDepth->size() == pixelCount);
+        if (capturedMotionBits) capturedMotionBits->resize(pixelCount);
+        if (capturedDepthBits) capturedDepthBits->resize(pixelCount);
+        auto readback = [device newBufferWithLength:dataBytes * (readDepth ? 2 : 1)
                                            options:MTLResourceStorageModeShared];
         assert(readback);
         std::memset(readback.contents, 0xff, readback.length);
@@ -1741,15 +1749,15 @@ struct JitterRunner {
         [copy waitForFence:fence beforeEncoderStages:MTLStageBlit];
         [copy copyFromTexture:motion sourceSlice:0 sourceLevel:0
                  sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(test.outputWidth, 128, 1)
+                   sourceSize:MTLSizeMake(test.outputWidth, test.outputHeight, 1)
                      toBuffer:readback destinationOffset:0
-       destinationBytesPerRow:rowBytes destinationBytesPerImage:rowBytes * 128];
-        if (expectedDepth) {
+       destinationBytesPerRow:rowBytes destinationBytesPerImage:dataBytes];
+        if (readDepth) {
             [copy copyFromTexture:depth sourceSlice:0 sourceLevel:0
                      sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(test.outputWidth, 128, 1)
-                         toBuffer:readback destinationOffset:rowBytes * 128
-           destinationBytesPerRow:rowBytes destinationBytesPerImage:rowBytes * 128];
+                       sourceSize:MTLSizeMake(test.outputWidth, test.outputHeight, 1)
+                         toBuffer:readback destinationOffset:dataBytes
+           destinationBytesPerRow:rowBytes destinationBytesPerImage:dataBytes];
         }
         if (colorReadback) {
             [copy copyFromTexture:finalOutput sourceSlice:0 sourceLevel:0
@@ -1763,6 +1771,11 @@ struct JitterRunner {
         [buffer endCommandBuffer];
         auto options = [MTL4CommitOptions new];
         auto completed = dispatch_semaphore_create(0);
+        auto gpuCompleted = dispatch_semaphore_create(0);
+        auto completionEvent = [device newSharedEvent];
+        assert(completionEvent);
+        [completionEvent notifyListener:[MTLSharedEventListener sharedListener] atValue:1
+            block:^(id<MTLSharedEvent>, uint64_t) { dispatch_semaphore_signal(gpuCompleted); }];
         [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
             if (feedback.error)
                 std::fprintf(stderr, "%s: GPU error: %s\n", test.name,
@@ -1771,6 +1784,9 @@ struct JitterRunner {
             dispatch_semaphore_signal(completed);
         }];
         [queue commit:&buffer count:1 options:options];
+        [queue signalEvent:completionEvent value:1];
+        assert(dispatch_semaphore_wait(gpuCompleted,
+            dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) == 0);
         assert(dispatch_semaphore_wait(completed,
             dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) == 0);
 #ifdef FG_CAMERA_FIXTURE
@@ -1790,29 +1806,36 @@ struct JitterRunner {
         // Read actual GPU-normalized vectors, not an interpolated-color MAE.
         // All pixels must match, including edges; stop diagnostics at the first mismatch.
         bool pixelsGood = true;
-        for (unsigned y = 0; y < 128 && pixelsGood; ++y) {
+        for (unsigned y = 0; y < test.outputHeight && pixelsGood; ++y) {
             for (unsigned x = 0; x < test.outputWidth && pixelsGood; ++x) {
                 __fp16 value[2];
                 std::memcpy(value, static_cast<const char*>(readback.contents) +
                             y * rowBytes + x * sizeof(value), sizeof(value));
                 const auto index = y * test.outputWidth + x;
+                if (capturedMotionBits)
+                    std::memcpy(&(*capturedMotionBits)[index], value, sizeof(value));
                 pixelsGood = near(test.name, "GPU motion.x", float(value[0]),
                     expectedMotion ? float((*expectedMotion)[index][0]) : test.pixelsX);
                 pixelsGood &= near(test.name, "GPU motion.y", float(value[1]),
                     expectedMotion ? float((*expectedMotion)[index][1]) : test.pixelsY);
-                if (expectedDepth) {
+                if (readDepth) {
                     float actualDepth;
+                    std::uint32_t bits = 0;
                     if (depth.pixelFormat == MTLPixelFormatR16Float) {
                         __fp16 value;
                         std::memcpy(&value, static_cast<const char*>(readback.contents) +
-                            rowBytes * 128 + y * rowBytes + x * sizeof(value), sizeof(value));
+                            dataBytes + y * rowBytes + x * sizeof(value), sizeof(value));
+                        std::memcpy(&bits, &value, sizeof(value));
                         actualDepth = float(value);
                     } else {
                         std::memcpy(&actualDepth, static_cast<const char*>(readback.contents) +
-                            rowBytes * 128 + y * rowBytes + x * sizeof(float), sizeof(float));
+                            dataBytes + y * rowBytes + x * sizeof(float), sizeof(float));
+                        std::memcpy(&bits, &actualDepth, sizeof(bits));
                     }
-                    pixelsGood &= near(test.name, "GPU depth", actualDepth,
-                                       (*expectedDepth)[index]);
+                    if (capturedDepthBits) (*capturedDepthBits)[index] = bits;
+                    if (expectedDepth)
+                        pixelsGood &= near(test.name, "GPU depth", actualDepth,
+                                           (*expectedDepth)[index]);
                 }
                 if (!pixelsGood) std::fprintf(stderr, "  pixel (%u, %u)\n", x, y);
             }
@@ -1866,6 +1889,7 @@ struct JitterRunner {
         }
         failures += !(good && pixelsGood && colorGood); ++frames;
         [options release]; dispatch_release(completed);
+        [completionEvent release]; dispatch_release(gpuCompleted);
         // The execution lease and readback allocation outlive completion and all reads.
         if (retainedExecution) *retainedExecution = lease;
         lease.reset();
@@ -1905,6 +1929,7 @@ struct JitterRunner {
             State state;
             state.kernels.library = Object(library);
             const bool fusedUnavailable = [unavailable isEqualToString:@"yaagl_fg_normalize_depth_motion_r32"];
+            const bool referenceUnavailable = [unavailable isEqualToString:@"yaagl_fg_resample_depth"];
             __block bool injected = false;
             const IMP replacement = imp_implementationWithBlock(^id<MTLFunction>(id target, NSString* name) {
                 if (target == library && [name isEqualToString:unavailable]) {
@@ -1924,8 +1949,8 @@ struct JitterRunner {
                 method_setImplementation(method, replacement);
                 // A missing shader rejects only the depth format that requires it.
                 assert(bool(configurationFor(depth32)) == !fusedUnavailable);
-                assert(bool(configurationFor(depth16)) == fusedUnavailable);
-                assert(injected);
+                assert(bool(configurationFor(depth16)) == (fusedUnavailable || referenceUnavailable));
+                assert(injected == !referenceUnavailable);
             } @finally {
                 method_setImplementation(method, original);
                 imp_removeBlock(replacement);
@@ -2512,12 +2537,14 @@ struct JitterRunner {
         assert(!state->scene->idle);
     }
 
-    void spatialJitter(bool displayMotion) {
+    void spatialJitter(bool displayMotion, bool reversed = false,
+                       MTLPixelFormat depthFormat = MTLPixelFormatR32Float) {
         @autoreleasepool {
             auto state = std::make_shared<State>();
             // Jitter-free MV values still live on a jittered low-resolution grid.
             state->creation.flags = displayMotion
                 ? YAAGL_FSR_FG_DISPLAY_RESOLUTION_MOTION_VECTORS : 0;
+            if (reversed) state->creation.flags |= YAAGL_FSR_FG_DEPTH_INVERTED;
             state->creation.display_width = state->creation.display_height = 128;
             const unsigned motionSize = displayMotion ? 128 : 64;
             std::vector<float> depths(64 * 64);
@@ -2525,6 +2552,10 @@ struct JitterRunner {
             for (unsigned y = 0; y < 64; ++y)
                 for (unsigned x = 0; x < 64; ++x)
                     depths[y * 64 + x] = .125f + float(y * 64 + x) / 8192.f;
+            std::vector<__fp16> halfDepths(depths.size());
+            if (depthFormat == MTLPixelFormatR16Float)
+                for (unsigned i = 0; i < depths.size(); ++i)
+                    depths[i] = float(halfDepths[i] = __fp16(depths[i]));
             for (unsigned y = 0; y < motionSize; ++y)
                 for (unsigned x = 0; x < motionSize; ++x)
                     motions[y * motionSize + x] = {__fp16(x / 8.f), __fp16(y / 8.f)};
@@ -2535,13 +2566,17 @@ struct JitterRunner {
                     .jitterX = frame == 1 ? .5f : -.5f,
                     .jitterY = frame == 1 ? -.5f : .5f,
                     .cancellationX = 0, .cancellationY = 0, .pixelsX = 0, .pixelsY = 0,
-                    .scaleX = 1, .scaleY = 1, .previousValid = frame != 1
+                    .scaleX = 1, .scaleY = 1, .previousValid = frame != 1,
+                    .depthFormat = depthFormat
                 };
                 auto prepared = prepare(state, test);
                 auto& snapshot = *prepared->impl_->snapshot;
                 [(id<MTLTexture>)snapshot.depth->texture.get()
                     replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0
-                    withBytes:depths.data() bytesPerRow:64 * sizeof(float)];
+                    withBytes:depthFormat == MTLPixelFormatR16Float
+                        ? static_cast<const void*>(halfDepths.data())
+                        : static_cast<const void*>(depths.data())
+                    bytesPerRow:64 * (depthFormat == MTLPixelFormatR16Float ? 2 : 4)];
                 [(id<MTLTexture>)snapshot.motion->texture.get()
                     replaceRegion:MTLRegionMake2D(0, 0, motionSize, motionSize) mipmapLevel:0
                     withBytes:motions.data() bytesPerRow:motionSize * sizeof(motions[0])];
@@ -2556,10 +2591,24 @@ struct JitterRunner {
                         const unsigned sy = frame == 2 ? std::min((y + 1) / 2, 63u)
                                                         : (y ? (y - 1) / 2 : 0);
                         const auto index = y * 128 + x;
-                        expectedDepth[index] = depths[sy * 64 + sx];
+                        unsigned dx = sx, dy = sy;
+                        // Preserve center-first ownership when R16 quantization
+                        // makes several nearest-depth samples equal.
+                        const int offsets[8][2]{{1,0},{0,1},{0,-1},{-1,0},
+                                                 {-1,1},{1,1},{-1,-1},{1,-1}};
+                        if (!displayMotion)
+                            for (const auto& offset : offsets) {
+                                int nx = int(sx) + offset[0], ny = int(sy) + offset[1];
+                                if (nx < 0 || ny < 0 || nx >= 64 || ny >= 64) continue;
+                                float candidate = depths[ny * 64 + nx], nearest = depths[dy * 64 + dx];
+                                if (reversed ? candidate > nearest : candidate < nearest) {
+                                    dx = nx; dy = ny;
+                                }
+                            }
+                        expectedDepth[index] = depths[dy * 64 + dx];
                         expectedMotion[index] = displayMotion
                             ? motions[y * motionSize + x]
-                            : std::array<__fp16, 2>{__fp16(sx / 4.f), __fp16(sy / 4.f)};
+                            : std::array<__fp16, 2>{__fp16(dx / 4.f), __fp16(dy / 4.f)};
                     }
                 }
                 encode(prepared, test, nullptr, &expectedMotion, &expectedDepth);
@@ -2956,26 +3005,113 @@ struct JitterRunner {
                                     const unsigned sy = unsigned(std::clamp(
                                         int(std::floor((y + top + .5f) * .5f + test.jitterY)),
                                         0, int(renderHeight - 1)));
+                                    const unsigned dx = displayMotion ? sx : inverted
+                                        ? std::min(sx + 1, renderWidth - 1) : sx ? sx - 1 : sx;
+                                    const unsigned dy = displayMotion ? sy : inverted
+                                        ? std::min(sy + 1, renderHeight - 1) : sy ? sy - 1 : sy;
                                     const auto index = y * cropWidth + x;
-                                    const float depthValue = depths[sy * renderWidth + sx];
+                                    const float depthValue = depths[dy * renderWidth + dx];
                                     expectedDepth[index] = half ? float(__fp16(depthValue)) : depthValue;
                                     const auto value = displayMotion
                                         ? motion[(y + top) * motionWidth + x + left]
-                                        : motion[sy * motionWidth + sx];
+                                        : motion[dy * motionWidth + dx];
                                     const float factor = displayMotion ? 1.f : 2.f;
                                     expectedMotion[index] = {
                                         __fp16((float(value[0]) - test.cancellationX) * factor),
                                         __fp16((float(value[1]) - test.cancellationY) * factor)};
                                 }
-                            // At the first cropped pixel, frame 1 selects render (17,31).
-                            if (frame == 1)
-                                assert(expectedDepth[0] == 17.f / 512.f + 31.f / 1024.f);
+                            // Frame 1 starts at render (17,31), before dilation.
+                            if (frame == 1) {
+                                const unsigned x = displayMotion ? 17 : inverted ? 18 : 16;
+                                const unsigned y = displayMotion ? 31 : inverted ? 32 : 30;
+                                assert(expectedDepth[0] == x / 512.f + y / 1024.f);
+                            }
                             encode(prepared, test, nullptr, &expectedMotion, &expectedDepth);
                             auto effect = (id<MTLFXFrameInterpolatorBase>)impl.configuration->factory.get();
                             assert(bool(effect.depthReversed) == inverted);
                         }
                         releaseHudRow(state->hudCounted);
                     }
+                }
+            }
+            for (bool half : {false, true}) {
+                for (bool inverted : {false, true}) {
+                    std::array<std::shared_ptr<State>, 2> states;
+                    std::vector<std::array<std::uint16_t, 2>> motionBits[2];
+                    std::vector<std::uint32_t> depthBits[2];
+                    std::vector<float> depths(renderWidth * renderHeight);
+                    std::vector<std::uint16_t> halfDepths(depths.size());
+                    std::vector<std::array<__fp16, 2>> motion(depths.size());
+                    for (unsigned y = 0; y < renderHeight; ++y)
+                        for (unsigned x = 0; x < renderWidth; ++x) {
+                            const auto index = y * renderWidth + x;
+                            depths[index] = x / 512.f + y / 1024.f;
+                            const __fp16 value = __fp16(depths[index]);
+                            std::memcpy(&halfDepths[index], &value, sizeof(value));
+                            motion[index] = {__fp16(x / 8.f), __fp16(y / 8.f)};
+                        }
+                    for (unsigned mode = 0; mode < states.size(); ++mode) {
+                        auto& state = states[mode];
+                        state = std::make_shared<State>();
+                        state->creation.display_width = displayWidth;
+                        state->creation.display_height = displayHeight;
+                        state->creation.flags = inverted ? YAAGL_FSR_FG_DEPTH_INVERTED : 0;
+                        const unsigned width = mode ? cropWidth : displayWidth;
+                        const unsigned height = mode ? cropHeight : displayHeight;
+                        JitterFrame test{
+                            .name = "public crop/full normalization window", .frame = 1,
+                            .renderWidth = renderWidth, .renderHeight = renderHeight,
+                            .jitterX = 0, .jitterY = 0,
+                            .cancellationX = 0, .cancellationY = 0, .pixelsX = 0, .pixelsY = 0,
+                            .scaleX = 1, .scaleY = 1, .previousValid = false,
+                            .outputWidth = width, .outputHeight = height,
+                            .depthFormat = half ? MTLPixelFormatR16Float : MTLPixelFormatR32Float
+                        };
+                        auto prepared = prepare(state, test);
+                        auto& impl = *prepared->impl_;
+                        impl.snapshot->depth->texture = half
+                            ? pixelTexture(device, MTLPixelFormatR16Float, renderWidth, renderHeight, halfDepths)
+                            : pixelTexture(device, MTLPixelFormatR32Float, renderWidth, renderHeight, depths);
+                        impl.snapshot->motion->texture = pixelTexture(device, MTLPixelFormatRG16Float,
+                            renderWidth, renderHeight, motion);
+                        auto& d = impl.dispatch;
+                        d.generation_rect_left = mode ? left : 0;
+                        d.generation_rect_top = mode ? top : 0;
+                        d.generation_rect_width = width; d.generation_rect_height = height;
+                        d.present_x = d.hudless_x = d.output_x = d.generation_rect_left;
+                        d.present_y = d.hudless_y = d.output_y = d.generation_rect_top;
+                        std::vector<float> expectedDepth(width * height);
+                        std::vector<std::array<__fp16, 2>> expectedMotion(width * height);
+                        for (unsigned y = 0; y < height; ++y)
+                            for (unsigned x = 0; x < width; ++x) {
+                                unsigned sx = (x + (mode ? left : 0)) / 2;
+                                unsigned sy = (y + (mode ? top : 0)) / 2;
+                                sx = inverted ? std::min(sx + 1, renderWidth - 1) : sx ? sx - 1 : sx;
+                                sy = inverted ? std::min(sy + 1, renderHeight - 1) : sy ? sy - 1 : sy;
+                                expectedDepth[y * width + x] = depths[sy * renderWidth + sx];
+                                expectedMotion[y * width + x] = {__fp16(sx / 4.f), __fp16(sy / 4.f)};
+                            }
+                        encode(prepared, test, nullptr, &expectedMotion, &expectedDepth,
+                            nullptr, -1, nullptr, &motionBits[mode], &depthBits[mode]);
+                    }
+                    unsigned motionMismatches = 0, depthMismatches = 0;
+                    for (unsigned y = 0; y < cropHeight; ++y)
+                        for (unsigned x = 0; x < cropWidth; ++x) {
+                            const auto full = (y + top) * displayWidth + x + left;
+                            const auto crop = y * cropWidth + x;
+                            motionMismatches += std::memcmp(&motionBits[0][full], &motionBits[1][crop],
+                                sizeof(motionBits[0][full])) != 0;
+                            depthMismatches += depthBits[0][full] != depthBits[1][crop];
+                        }
+                    std::array<__fp16, 2> fullFirst, cropFirst;
+                    std::memcpy(&fullFirst, &motionBits[0][top * displayWidth + left], sizeof(fullFirst));
+                    std::memcpy(&cropFirst, &motionBits[1][0], sizeof(cropFirst));
+                    std::fprintf(stderr, "PUBLIC_CROP_WINDOW half=%u inverted=%u pixels=%u "
+                        "motionMismatches=%u depthMismatches=%u full=(%g,%g) crop=(%g,%g)\n",
+                        half, inverted, cropWidth * cropHeight, motionMismatches, depthMismatches,
+                        float(fullFirst[0]), float(fullFirst[1]), float(cropFirst[0]), float(cropFirst[1]));
+                    assert(!motionMismatches && !depthMismatches);
+                    for (auto& state : states) releaseHudRow(state->hudCounted);
                 }
             }
         }
@@ -3249,6 +3385,9 @@ int main() {
         runner.publicRectangleAlignment();
         runner.cacheHistory();
         runner.spatialJitter(false);
+        runner.spatialJitter(false, true);
+        runner.spatialJitter(false, false, MTLPixelFormatR16Float);
+        runner.spatialJitter(false, true, MTLPixelFormatR16Float);
         runner.spatialJitter(true);
         runner.pipelineRequirements();
         runner.prepassFailures();
@@ -3313,7 +3452,7 @@ int main() { @autoreleasepool {
         for (unsigned mode = 0; mode < 3; ++mode) {
             JitterFrame test{.name="previous color production control", .frame=frame,
                 .renderWidth=renderWidth, .renderHeight=128, .jitterX=0, .jitterY=0,
-                .cancellationX=0, .cancellationY=0, .pixelsX=width == 512 ? 4.0625f : 3.998046875f, .pixelsY=0,
+                .cancellationX=0, .cancellationY=0, .pixelsX=width == 512 ? 4.0625f : 4.f, .pixelsY=0,
                 .scaleX=16, .scaleY=4, .dispatchReset=frame==5 || mode==2,
                 .previousValid=frame!=1, .outputWidth=width};
             auto prepared = runner.prepare(states[mode], test);
@@ -4652,14 +4791,23 @@ NATIVE_FUSION = r'''
 static void complete(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> buffer) {
     [buffer endCommandBuffer];
     auto done = dispatch_semaphore_create(0);
+    auto eventDone = dispatch_semaphore_create(0);
+    auto event = [queue.device newSharedEvent];
+    assert(event);
+    [event notifyListener:[MTLSharedEventListener sharedListener] atValue:1
+        block:^(id<MTLSharedEvent>, uint64_t) { dispatch_semaphore_signal(eventDone); }];
     auto options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         assert(!feedback.error);
         dispatch_semaphore_signal(done);
     }];
     [queue commit:&buffer count:1 options:options];
+    [queue signalEvent:event value:1];
+    assert(dispatch_semaphore_wait(eventDone, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) == 0);
     assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) == 0);
     [options release];
+    [event release];
+    dispatch_release(eventDone);
     dispatch_release(done);
 }
 template<class Pixel>
@@ -4689,12 +4837,126 @@ int main() {
         auto decodePair = makePipeline(device, library, @"yaagl_fg_decode_scene_ui");
         assert(depthPipeline && motionPipeline && fusedPipeline && decodePipeline && decodePair);
         const auto usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        {
+            // RG16Float float-typed stores can truncate on Apple GPUs. Both
+            // normalization paths must instead match CPU nearest-even conversion.
+            constexpr unsigned width = 64, height = 32;
+            const float controls[]{0.f, 1.0008f, 10.006f, 64.05f, 256.2f,
+                512.4f, 1024.8f, 2049.6f, 3841.6f, 1.00048828125f,
+                1.00146484375f, 65504.f, 65519.f, 65520.f, 65521.f,
+                65535.f, 65536.f, 1.e6f, 0x1p120f, INFINITY, NAN};
+            std::vector<std::array<float, 2>> values(width * height);
+            for (unsigned i = 0; i < values.size(); ++i) {
+                float value = i < std::size(controls) ? controls[i] :
+                    std::ldexp(1.f + float(i % 97) / 97.f, int(i % 26) - 10);
+                values[i] = {value, -value};
+            }
+            auto input = pixelTexture(device, MTLPixelFormatRG32Float, width, height, values);
+            auto inputDepth = uniformTexture(device, MTLPixelFormatR32Float, width, height, .5f);
+            auto split = uniformTexture(device, MTLPixelFormatRG16Float, width, height,
+                std::array<__fp16, 2>{}, usage);
+            auto fused = uniformTexture(device, MTLPixelFormatRG16Float, width, height,
+                std::array<__fp16, 2>{}, usage);
+            auto previous = uniformTexture(device, MTLPixelFormatRG16Float, width, height,
+                std::array<__fp16, 2>{}, usage);
+            auto previousLibrary = [device newLibraryWithSource:
+                @"#include <metal_stdlib>\nusing namespace metal;\n"
+                 "kernel void previous_store(texture2d<float,access::read> s [[texture(0)]],"
+                 "texture2d<float,access::write> d [[texture(1)]],uint2 t [[thread_position_in_grid]])"
+                 "{d.write(float4(s.read(t).xy,0.f,0.f),t);}"
+                options:nil error:&error];
+            assert(previousLibrary && !error);
+            auto previousPipeline = makePipeline(device, previousLibrary, @"previous_store");
+            assert(previousPipeline);
+            auto outputDepth = uniformTexture(device, MTLPixelFormatR32Float, width, height, 0.f, usage);
+            FgParams parameters[2]{};
+            for (auto& p : parameters) {
+                p.extent[0] = p.sourceExtent[0] = p.outputExtent[0] = p.motionTargetExtent[0] = width;
+                p.extent[1] = p.sourceExtent[1] = p.outputExtent[1] = p.motionTargetExtent[1] = height;
+                p.motionScale[0] = p.motionScale[1] = 1;
+            }
+            auto constants = [device newBufferWithBytes:parameters length:sizeof(parameters)
+                                                options:MTLResourceStorageModeShared];
+            auto allocator = [device newCommandAllocator];
+            auto buffer = [device newCommandBuffer]; auto fence = [device newFence];
+            auto descriptor = [MTL4ArgumentTableDescriptor new];
+            descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = 7;
+            descriptor.initializeBindings = YES;
+            auto table = [device newArgumentTableWithDescriptor:descriptor error:&error];
+            [descriptor release];
+            assert(constants && allocator && buffer && fence && table && !error);
+            [buffer beginCommandBufferWithAllocator:allocator];
+            auto execution = std::make_shared<ExecutionLease::Impl>();
+            execution->prepared = std::make_shared<PreparedFrame::Impl>();
+            execution->prepared->configuration = std::make_shared<Configuration>();
+            execution->prepared->configuration->device = Object(device);
+            execution->objects = {input, inputDepth, split, fused, previous, outputDepth,
+                Object(constants), Object(table)};
+            assert(execution->makeResident(buffer));
+            auto initial = [buffer computeCommandEncoder];
+            [initial updateFence:fence afterEncoderStages:MTLStageDispatch];
+            [initial endEncoding];
+            assert(computePass(buffer, fence, table, 8,
+                (id<MTLComputePipelineState>)motionPipeline.get(),
+                {.source = (id<MTLTexture>)input.get(), .destination = (id<MTLTexture>)split.get(),
+                 .auxiliary0 = (id<MTLTexture>)inputDepth.get(),
+                 .auxiliary1 = (id<MTLTexture>)outputDepth.get()},
+                constants, 0, parameters[1], execution->objects));
+            assert(computePass(buffer, fence, table, 8,
+                (id<MTLComputePipelineState>)fusedPipeline.get(),
+                {.source = (id<MTLTexture>)input.get(), .destination = (id<MTLTexture>)fused.get(),
+                 .auxiliary0 = (id<MTLTexture>)inputDepth.get(),
+                 .auxiliary1 = (id<MTLTexture>)outputDepth.get()},
+                constants, 0, parameters[0], execution->objects));
+            assert(computePass(buffer, fence, table, 8,
+                (id<MTLComputePipelineState>)previousPipeline.get(),
+                {.source = (id<MTLTexture>)input.get(), .destination = (id<MTLTexture>)previous.get()},
+                constants, 0, parameters[0], execution->objects));
+            complete(queue, buffer);
+            equalPixels<std::array<std::uint16_t, 2>>(split, fused);
+            std::vector<std::array<__fp16, 2>> actual(values.size());
+            [(id<MTLTexture>)split.get() getBytes:actual.data()
+                bytesPerRow:width * sizeof(actual[0])
+                fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+            std::vector<std::array<__fp16, 2>> prior(values.size());
+            [(id<MTLTexture>)previous.get() getBytes:prior.data()
+                bytesPerRow:width * sizeof(prior[0])
+                fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+            for (unsigned i = 0; i < std::size(controls); ++i)
+                if (std::isfinite(controls[i]) && controls[i] >= 65520.f)
+                    std::fprintf(stderr, "MOTION_OVERFLOW input=%g previous=(%g,%g) current=(%g,%g)\n",
+                        controls[i], float(prior[i][0]), float(prior[i][1]),
+                        float(actual[i][0]), float(actual[i][1]));
+            for (unsigned i = 0; i < values.size(); ++i)
+                for (unsigned c = 0; c < 2; ++c) {
+                    const float value = values[i][c];
+                    __fp16 expected = __fp16(std::isfinite(value)
+                        ? std::clamp(value, -65504.f, 65504.f) : value);
+                    if (std::isnan(values[i][c])) assert(std::isnan(float(actual[i][c])));
+                    else assert(!std::memcmp(&actual[i][c], &expected, sizeof(expected)));
+                    if (std::isfinite(value) && std::fabs(value) >= 65520.f) {
+                        __fp16 saturated = __fp16(std::copysign(65504.f, value));
+                        assert(!std::memcmp(&prior[i][c], &saturated, sizeof(saturated)));
+                        assert(!std::memcmp(&actual[i][c], &prior[i][c], sizeof(saturated)));
+                    }
+                }
+            std::printf("MOTION_ROUNDING_RESULT signed_components=%zu mismatches=0 split_fused_equal=1\n",
+                        values.size() * 2);
+            execution.reset();
+            [constants release]; [table release]; [fence release];
+            [buffer release]; [allocator release];
+            [previousLibrary release];
+        }
         const std::uint32_t bits[]{0, 0x80000000u, 1, 0x80000001u, 0x007fffffu,
             0x00800000u, 0x00800001u, 0x33800000u, 0x3f000000u, 0x3f800000u, 0xbf000000u};
         std::vector<float> depths(7 * 5);
         for (unsigned i = 0; i < depths.size(); ++i)
             std::memcpy(&depths[i], &bits[i % std::size(bits)], 4);
         auto sourceDepth = pixelTexture(device, MTLPixelFormatR32Float, 7, 5, depths);
+        std::vector<float> closeDepths(depths.size());
+        for (unsigned i = 0; i < closeDepths.size(); ++i)
+            closeDepths[i] = .5f + i * 0x1p-24f;
+        auto closeDepth = pixelTexture(device, MTLPixelFormatR32Float, 7, 5, closeDepths);
         std::vector<std::array<float, 2>> vectors(11 * 9);
         for (unsigned i = 0; i < vectors.size(); ++i)
             vectors[i] = {i % 3 == 0 ? -.5f : float(i % 11) / 16,
@@ -4702,6 +4964,7 @@ int main() {
         auto sourceMotion = pixelTexture(device, MTLPixelFormatRG32Float, 11, 9, vectors);
         auto splitDepth = uniformTexture(device, MTLPixelFormatR32Float, 17, 13, 0.f, usage);
         auto fusedDepth = uniformTexture(device, MTLPixelFormatR32Float, 17, 13, 0.f, usage);
+        auto motionDepth = uniformTexture(device, MTLPixelFormatR32Float, 17, 13, 0.f, usage);
         auto splitMotion = uniformTexture(device, MTLPixelFormatRG16Float, 17, 13,
             std::array<std::uint16_t, 2>{}, usage);
         auto fusedMotion = uniformTexture(device, MTLPixelFormatRG16Float, 17, 13,
@@ -4709,12 +4972,17 @@ int main() {
         unsigned cases = 0;
         for (unsigned camera = 0; camera < 5; ++camera)
             for (unsigned invalid = 0; invalid < 2; ++invalid)
-                for (unsigned grid = 0; grid < 3; ++grid) {
+                for (unsigned grid = 0; grid < 4; ++grid) {
+                    // Unequal neighboring floats less than 1e-6 apart must
+                    // still select the exact nearest depth and its motion.
+                    const auto& caseDepth = grid == 3 ? closeDepth : sourceDepth;
                     FgParams parameters[2]{};
                     auto& depth = parameters[0]; auto& motion = parameters[1];
                     depth.extent[0] = motion.extent[0] = 17;
                     depth.extent[1] = motion.extent[1] = 13;
                     depth.sourceExtent[0] = 7; depth.sourceExtent[1] = 5;
+                    depth.depthDilation = grid != 0;
+                    depth.depthInverted = invalid;
                     motion.sourceExtent[0] = 11; motion.sourceExtent[1] = 9;
                     depth.sourceJitterUv[0] = grid == 1 ? .5f / 7 : -.5f / 7;
                     depth.sourceJitterUv[1] = grid == 2 ? -.5f / 5 : .5f / 5;
@@ -4756,8 +5024,8 @@ int main() {
                     execution->prepared = std::make_shared<PreparedFrame::Impl>();
                     execution->prepared->configuration = std::make_shared<Configuration>();
                     execution->prepared->configuration->device = Object(device);
-                    execution->objects = {sourceDepth, sourceMotion, splitDepth, splitMotion,
-                        fusedDepth, fusedMotion, Object(constants), Object(table)};
+                    execution->objects = {caseDepth, sourceMotion, splitDepth, splitMotion,
+                        fusedDepth, fusedMotion, motionDepth, Object(constants), Object(table)};
                     assert(execution->makeResident(buffer));
                     auto initial = [buffer computeCommandEncoder];
                     [initial updateFence:fence afterEncoderStages:MTLStageDispatch];
@@ -4765,24 +5033,26 @@ int main() {
                     auto& retained = execution->objects;
                     assert(computePass(buffer, fence, table, 8,
                         (id<MTLComputePipelineState>)depthPipeline.get(),
-                        {.source = (id<MTLTexture>)sourceDepth.get(),
+                        {.source = (id<MTLTexture>)caseDepth.get(),
                          .destination = (id<MTLTexture>)splitDepth.get()},
                         constants, 0, depth, retained));
                     assert(computePass(buffer, fence, table, 8,
                         (id<MTLComputePipelineState>)motionPipeline.get(),
                         {.source = (id<MTLTexture>)sourceMotion.get(),
                          .destination = (id<MTLTexture>)splitMotion.get(),
-                         .auxiliary0 = (id<MTLTexture>)splitDepth.get()},
-                        constants, sizeof(FgParams), motion, retained));
+                         .auxiliary0 = (id<MTLTexture>)caseDepth.get(),
+                         .auxiliary1 = (id<MTLTexture>)motionDepth.get()},
+                        constants, 0, motion, retained));
                     assert(computePass(buffer, fence, table, 8,
                         (id<MTLComputePipelineState>)fusedPipeline.get(),
                         {.source = (id<MTLTexture>)sourceMotion.get(),
                          .destination = (id<MTLTexture>)fusedMotion.get(),
-                         .auxiliary0 = (id<MTLTexture>)sourceDepth.get(),
+                         .auxiliary0 = (id<MTLTexture>)caseDepth.get(),
                          .auxiliary1 = (id<MTLTexture>)fusedDepth.get()},
                         constants, 0, depth, retained));
                     complete(queue, buffer);
                     equalPixels<std::uint32_t>(splitDepth, fusedDepth);
+                    equalPixels<std::uint32_t>(motionDepth, fusedDepth);
                     equalPixels<std::array<std::uint16_t, 2>>(splitMotion, fusedMotion);
                     ++cases;
                     execution.reset();

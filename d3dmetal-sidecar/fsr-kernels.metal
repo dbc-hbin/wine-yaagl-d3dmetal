@@ -294,6 +294,8 @@ struct YaaglFgParams {
     float2 sourceJitterUv;
     float2 sourceUvScale;
     float2 sourceUvOffset;
+    uint depthDilation;
+    uint depthInverted;
 };
 
 static uint2 fg_source_position(uint2 tid, constant YaaglFgParams& params) {
@@ -301,6 +303,69 @@ static uint2 fg_source_position(uint2 tid, constant YaaglFgParams& params) {
                 params.sourceUvScale + params.sourceUvOffset + params.sourceJitterUv;
     return uint2(clamp(floor(uv * float2(params.sourceExtent)),
                        float2(0.0f), float2(params.sourceExtent - 1u)));
+}
+
+static uint2 fg_nearest_depth(texture2d<float, access::read> source, uint2 center,
+                              constant YaaglFgParams& params) {
+    uint2 nearest = center;
+    if (!params.depthDilation) return nearest;
+    float nearestDepth = source.read(center).r;
+    const int2 offsets[8] = {int2(1, 0), int2(0, 1), int2(0, -1), int2(-1, 0),
+                            int2(-1, 1), int2(1, 1), int2(-1, -1), int2(1, -1)};
+    for (uint i = 0; i < 8; ++i) {
+        int2 position = int2(center) + offsets[i];
+        if (any(position < 0) || any(position >= int2(params.sourceExtent))) continue;
+        float candidate = source.read(uint2(position)).r;
+        if (params.depthInverted ? candidate > nearestDepth : candidate < nearestDepth) {
+            nearest = uint2(position);
+            nearestDepth = candidate;
+        }
+    }
+    return nearest;
+}
+
+struct FgDepthSample {
+    uint2 position;
+    float depth;
+};
+
+static FgDepthSample fg_gather_nearest_depth(texture2d<float> source, uint2 center,
+                                            constant YaaglFgParams& params) {
+    if (!params.depthDilation) return {center, source.read(center).r};
+    constexpr sampler gatherSampler(coord::pixel, address::clamp_to_edge, filter::nearest);
+    const float2 position = float2(center);
+    const float4 topLeft = source.gather(gatherSampler, position);
+    const float4 topRight = source.gather(gatherSampler, position + float2(1.0f, 0.0f));
+    const float4 bottomLeft = source.gather(gatherSampler, position + float2(0.0f, 1.0f));
+    const float4 bottomRight = source.gather(gatherSampler, position + 1.0f);
+    FgDepthSample nearest{center, topLeft.y};
+    const int2 offsets[8] = {int2(1, 0), int2(0, 1), int2(0, -1), int2(-1, 0),
+                            int2(-1, 1), int2(1, 1), int2(-1, -1), int2(1, -1)};
+    const float depths[8] = {topRight.y, bottomLeft.y, topLeft.z, topLeft.x,
+                            bottomLeft.x, bottomRight.y, topLeft.w, topRight.z};
+    for (uint i = 0; i < 8; ++i) {
+        int2 candidatePosition = int2(center) + offsets[i];
+        if (any(candidatePosition < 0) || any(candidatePosition >= int2(params.sourceExtent))) continue;
+        float candidate = depths[i];
+        if (params.depthInverted ? candidate > nearest.depth : candidate < nearest.depth) {
+            nearest.position = uint2(candidatePosition);
+            nearest.depth = candidate;
+        }
+    }
+    return nearest;
+}
+
+static uint2 fg_motion_position(uint2 tid, uint2 depthPosition,
+                                constant YaaglFgParams& depth,
+                                constant YaaglFgParams& motion) {
+    if (!depth.depthDilation) return fg_source_position(tid, motion);
+    // Use the selected depth sample's stable position on the motion grid too.
+    float2 stable = (float2(depthPosition) + 0.5f) / float2(depth.sourceExtent) -
+                    depth.sourceJitterUv;
+    float2 local = (stable - depth.sourceUvOffset) / depth.sourceUvScale;
+    float2 uv = local * motion.sourceUvScale + motion.sourceUvOffset + motion.sourceJitterUv;
+    return uint2(clamp(floor(uv * float2(motion.sourceExtent)),
+                       float2(0.0f), float2(motion.sourceExtent - 1u)));
 }
 
 static float3 fg_decode(float3 value, constant YaaglFgParams& params) {
@@ -378,34 +443,42 @@ static float2 fg_motion(float2 value, float depth,
     return pixels;
 }
 
-kernel void yaagl_fg_normalize_motion(
-    texture2d<float, access::read> source [[texture(0)]],
-    texture2d<float, access::write> destination [[texture(1)]],
-    texture2d<float, access::read> depth [[texture(2)]],
-    constant YaaglFgParams& params [[buffer(0)]],
-    uint2 tid [[thread_position_in_grid]]) {
-    if (any(tid >= params.extent)) return;
-    float2 value = source.read(uint2(params.sourceOrigin) + fg_source_position(tid, params)).xy;
-    float2 pixels = fg_motion(value, params.reconstructCameraMotion ? depth.read(tid).r : 0.0f,
-                             params, tid);
-    destination.write(float4(pixels, 0.0f, 0.0f), tid);
+static void fg_normalize_depth_motion(
+    texture2d<float, access::read> motion,
+    texture2d<half, access::write> normalizedMotion,
+    texture2d<float> depth,
+    texture2d<float, access::write> normalizedDepth,
+    constant YaaglFgParams* params, uint2 tid) {
+    if (any(tid >= params[0].extent)) return;
+    FgDepthSample nearest = fg_gather_nearest_depth(depth, fg_source_position(tid, params[0]), params[0]);
+    normalizedDepth.write(float4(nearest.depth, 0.0f, 0.0f, 1.0f), tid);
+    float2 value = motion.read(uint2(params[1].sourceOrigin) +
+        fg_motion_position(tid, nearest.position, params[0], params[1])).xy;
+    float2 pixels = fg_motion(value, nearest.depth, params[1], tid);
+    // Preserve finite saturation from the former truncating RG16Float store.
+    // Leave genuine infinity and NaN unchanged, including invalid-vector handling.
+    pixels = select(pixels, clamp(pixels, -65504.0f, 65504.0f), isfinite(pixels));
+    normalizedMotion.write(half4(half2(pixels), 0.0h, 0.0h), tid);
 }
 
-// R32Float only: source and normalized depth have the same stored float format.
-// Each input retains its own sampling grid and jitter offset.
-kernel void yaagl_fg_normalize_depth_motion_r32(
+kernel void yaagl_fg_normalize_motion(
     texture2d<float, access::read> motion [[texture(0)]],
-    texture2d<float, access::write> normalizedMotion [[texture(1)]],
-    texture2d<float, access::read> depth [[texture(2)]],
+    texture2d<half, access::write> normalizedMotion [[texture(1)]],
+    texture2d<float> depth [[texture(2)]],
     texture2d<float, access::write> normalizedDepth [[texture(3)]],
     constant YaaglFgParams* params [[buffer(0)]],
     uint2 tid [[thread_position_in_grid]]) {
-    if (any(tid >= params[0].extent)) return;
-    float4 storedDepth = depth.read(fg_source_position(tid, params[0]));
-    normalizedDepth.write(storedDepth, tid);
-    float2 value = motion.read(uint2(params[1].sourceOrigin) + fg_source_position(tid, params[1])).xy;
-    float2 pixels = fg_motion(value, storedDepth.r, params[1], tid);
-    normalizedMotion.write(float4(pixels, 0.0f, 0.0f), tid);
+    fg_normalize_depth_motion(motion, normalizedMotion, depth, normalizedDepth, params, tid);
+}
+
+kernel void yaagl_fg_normalize_depth_motion_r32(
+    texture2d<float, access::read> motion [[texture(0)]],
+    texture2d<half, access::write> normalizedMotion [[texture(1)]],
+    texture2d<float> depth [[texture(2)]],
+    texture2d<float, access::write> normalizedDepth [[texture(3)]],
+    constant YaaglFgParams* params [[buffer(0)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    fg_normalize_depth_motion(motion, normalizedMotion, depth, normalizedDepth, params, tid);
 }
 
 kernel void yaagl_fg_encode_scatter(
@@ -463,6 +536,6 @@ kernel void yaagl_fg_resample_depth(
     constant YaaglFgParams& params [[buffer(0)]],
     uint2 tid [[thread_position_in_grid]]) {
     if (any(tid >= params.extent)) return;
-    uint2 sourcePosition = fg_source_position(tid, params);
+    uint2 sourcePosition = fg_nearest_depth(source, fg_source_position(tid, params), params);
     destination.write(source.read(sourcePosition), tid);
 }

@@ -286,7 +286,6 @@ struct Kernels {
     Object library;
     Object decode;
     Object decodeSceneUi;
-    Object depth;
     Object motion;
     Object depthMotion;
     Object encode;
@@ -313,7 +312,6 @@ struct Configuration {
     bool requiresPreviousColor = true;
     Object decodePipeline;
     Object decodeSceneUiPipeline;
-    Object depthPipeline;
     Object motionPipeline;
     Object depthMotionPipeline;
     Object encodePipeline;
@@ -622,11 +620,8 @@ std::shared_ptr<Configuration> configure(
                 kernels.depthMotion = makePipeline(device, library, @"yaagl_fg_normalize_depth_motion_r32");
             result->depthMotionPipeline = kernels.depthMotion;
         } else {
-            if (!kernels.depth)
-                kernels.depth = makePipeline(device, library, @"yaagl_fg_resample_depth");
             if (!kernels.motion)
                 kernels.motion = makePipeline(device, library, @"yaagl_fg_normalize_motion");
-            result->depthPipeline = kernels.depth;
             result->motionPipeline = kernels.motion;
         }
         if (!kernels.encode)
@@ -639,7 +634,7 @@ std::shared_ptr<Configuration> configure(
         if (distortionEnabled) result->distortionPipeline = kernels.distortion;
         if (!result->decodePipeline ||
             (depthFormat == MTLPixelFormatR32Float ? !result->depthMotionPipeline
-                : (!result->depthPipeline || !result->motionPipeline)) ||
+                : !result->motionPipeline) ||
             (ui != MTLPixelFormatInvalid && !result->decodeSceneUiPipeline) ||
             !result->encodePipeline || (distortionEnabled && !result->distortionPipeline))
             return {};
@@ -949,8 +944,10 @@ struct alignas(16) FgParams {
     float sourceJitterUv[2];
     float sourceUvScale[2] = {1.0f, 1.0f};
     float sourceUvOffset[2];
+    std::uint32_t depthDilation;
+    std::uint32_t depthInverted;
 };
-static_assert(sizeof(FgParams) == 208);
+static_assert(sizeof(FgParams) == 224);
 
 struct PassTextures {
     id<MTLTexture> source = nil;
@@ -1393,6 +1390,17 @@ bool PreparedFrame::encode(
                 motionParams.extent[1] = configuration.height;
                 const bool displayMotion = (state.creation.flags &
                     YAAGL_FSR_FG_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0;
+                // Display motion already owns stable color-grid silhouettes.
+                // Dilate only when reconstructing the lower-resolution motion grid.
+                // Public rectangles retain the full display's sampling density.
+                const NSUInteger depthSamplingWidth = d.independent_subrects
+                    ? configuration.width : state.creation.display_width;
+                const NSUInteger depthSamplingHeight = d.independent_subrects
+                    ? configuration.height : state.creation.display_height;
+                depthParams.depthDilation = !displayMotion &&
+                    (impl_->snapshot->depthWidth < depthSamplingWidth ||
+                     impl_->snapshot->depthHeight < depthSamplingHeight);
+                depthParams.depthInverted = (state.creation.flags & YAAGL_FSR_FG_DEPTH_INVERTED) != 0;
                 // Snapshot copies have already consumed the resource subrect origins.
                 motionParams.sourceExtent[0] = impl_->snapshot->motionWidth;
                 motionParams.sourceExtent[1] = impl_->snapshot->motionHeight;
@@ -1599,19 +1607,13 @@ bool PreparedFrame::encode(
                         return fail("encode_depth_motion_normalize");
                 } else {
                     if (!computePass(buffer, (id<MTLFence>)fence, argumentTable, threadgroupWidth,
-                                     (id<MTLComputePipelineState>)configuration.depthPipeline.get(),
-                                     {.source = (id<MTLTexture>)impl_->snapshot->depth->texture.get(),
-                                      .destination = (id<MTLTexture>)normalizedDepth.get()},
-                                     parameterBuffer, offsetof(ParameterBlock, depth), depthParams,
-                                     execution->objects, prepass.encoder))
-                        return fail("encode_depth_normalize");
-                    if (!computePass(buffer, (id<MTLFence>)fence, argumentTable, threadgroupWidth,
                                      (id<MTLComputePipelineState>)configuration.motionPipeline.get(),
                                      {.source = (id<MTLTexture>)impl_->snapshot->motion->texture.get(),
                                       .destination = (id<MTLTexture>)normalizedMotion.get(),
-                                      .auxiliary0 = (id<MTLTexture>)normalizedDepth.get()},
-                                     parameterBuffer, offsetof(ParameterBlock, motion), motionParams,
-                                     execution->objects, prepass.encoder, true))
+                                      .auxiliary0 = (id<MTLTexture>)impl_->snapshot->depth->texture.get(),
+                                      .auxiliary1 = (id<MTLTexture>)normalizedDepth.get()},
+                                     parameterBuffer, offsetof(ParameterBlock, depth), motionParams,
+                                     execution->objects, prepass.encoder))
                         return fail("encode_motion_normalize");
                 }
                 prepass.finish();
