@@ -82,13 +82,13 @@ Reflex 호출 없이 적용하려면 `YAAGL_D3DMETAL_LOW_LATENCY=force`를 설�
 
 강제 모드에서도 게임이 저지연을 요청하고 실제 Sleep을 호출하면 입력 전 경로로 전환합니다. 설정만 켜고 호출하지 않는 경우에는 전환하지 않습니다. Sleep 호출이 중단되거나 게임에서 Reflex를 끄면 Present 대기로 돌아가며, 두 경로에서 동시에 기다리지 않습니다. 따라서 게임의 Reflex OFF만으로 명시적으로 선택한 강제 모드가 꺼지지는 않습니다. 전체 기능을 끄려면 환경변수를 해제합니다. 강제 모드는 임의 게임의 입력 위치를 알 수 없으며 별도 시뮬레이션 스레드가 앞서가는 것까지 막지는 못합니다.
 
-협력 경로에서는 CPU가 예약한 프레임과 native Present 완료를 기다리는 프레임을 합쳐 최대 2개만 허용합니다. Sleep에서 먼저 예약하므로 렌더 스레드가 늦어져도 CPU가 계속 앞서가지 않습니다. Native Present 완료가 여유 공간을 반환하며 TEST·비진행 Present는 소비하지 않습니다. 협력 경로의 Present에는 추가 대기를 넣지 않습니다.
+협력 경로에서는 CPU가 예약한 프레임과 native Present 완료를 기다리는 시뮬레이션 프레임을 합쳐 최대 2개만 허용합니다. Sleep에서 먼저 예약하므로 렌더 스레드가 늦어져도 CPU가 계속 앞서가지 않습니다. 이 한도 안에서 Sleep은 고정 버전 LatencyFleX 컨트롤러의 Rust 포팅(`d3dmetal-sidecar/state/src/latencyflex.rs`)으로 입력 시점을 조절하며, 각 프레임의 Present 완료를 입력으로 씁니다. 진행 중인 프레임이 있을 때만 목표 시각까지 기다리고, 그 프레임의 예상 완료 시각(Present 시각에 직전 Present-완료 시간을 더한 값)에서 직전 프레임의 CPU 시간을 뺀 시점보다 늦게 기다리지 않습니다. Native Present 완료가 여유 공간을 반환하며 TEST·비진행 Present는 소비하지 않습니다. 협력 경로의 Present에는 추가 대기를 넣지 않습니다.
 
 TEST 뒤 실제 Present가 이어지면 예약을 유지합니다. TEST만 수행한 입력 반복이나 CPU 예약이 여러 개여서 TEST의 소속을 판별할 수 없는 경우에는, 발생하지 않을 GPU 완료를 기다리는 대신 대기를 비활성화합니다.
 
-두 모드 모두 활성 swapchain이 여러 개면 대기를 중단하며, 알려진 FFX 생성 프레임·Reflex out-of-band marker·겹치는 Present는 대기를 비활성화합니다. 협력 전용 모드는 동기화 이후 예약 없이 들어온 Present도 비활성화 조건입니다. 강제 모드보다 이 안전 조건이 우선합니다. 대기 경로 전환, 제외 판정과 native 객체 정리는 해당 대기자를 깨웁니다. Boost 요청은 힌트로 받지만 Apple GPU 클럭을 바꾸지 않습니다. NVAPI 최소 프레임 간격이 0이 아닌 요청은 `NVAPI_NOT_SUPPORTED`를 반환합니다. 고정 깊이 제한이며 FPS 제한기는 아닙니다. Sleep status는 실제 적격성과 관측한 대기 시간을 보고하며, `GetLatency`는 원본 구현으로 유지하므로 새로운 입력-화면 지연 측정값이 아닙니다.
+FFX 프레임 생성을 켜도 대기는 유지됩니다. 실제 Present보다 먼저 오는 보간 Present는 같은 시뮬레이션 프레임에 속하며 대기하지 않고, 생성 프레임만 표시하는 모드에서는 생성 Present가 프레임을 닫습니다. 두 모드 모두 활성 swapchain이 여러 개면 대기를 중단합니다. Reflex out-of-band marker, 겹치는 Present, 협력 전용 모드에서 동기화 이후 예약 없이 들어온 Present는 그때까지 시작된 Present와 그 뒤 Present 2개가 모두 끝날 때까지 대기를 멈춥니다. 원인이 매 프레임 반복되면 계속 멈춘 상태로 남습니다. 강제 모드보다 이 안전 조건이 우선합니다. 대기 경로 전환, 제외 판정과 native 객체 정리는 해당 대기자를 깨웁니다. Boost 요청은 힌트로 받지만 Apple GPU 클럭을 바꾸지 않습니다. NVAPI 최소 프레임 간격이 0이 아닌 요청은 `NVAPI_NOT_SUPPORTED`를 반환합니다. 고정 깊이 제한이며 FPS 제한기는 아닙니다. Sleep status는 실제 적격성과 관측한 대기 시간을 보고하며, `GetLatency`는 원본 구현으로 유지하므로 새로운 입력-화면 지연 측정값이 아닙니다.
 
-`node --test scripts/test-low-latency.mjs`는 이벤트 기반 동기화로 2개 제한, 지연 제출, 반환 전 완료 callback, rollback, 강제·Reflex 전환, 비차단 Present, 취소, 해제와 device 분리를 검사합니다. Native ABI·수명 근거와 측정 범위는 [저지연 조사 및 구현 기록](documentation/LOW-LATENCY-DESIGN.md)에 정리합니다.
+`node --test scripts/test-low-latency.mjs`는 이벤트 기반 동기화로 2개 제한, FG 프레임 묶음, 중단 후 복구, 지연 제출, 반환 전 완료 callback, rollback, 강제·Reflex 전환, 비차단 Present, 취소, 해제와 device 분리를 검사합니다. Native ABI·수명 근거와 측정 범위는 [저지연 조사 및 구현 기록](documentation/LOW-LATENCY-DESIGN.md)에 정리합니다.
 
 ## Wine과 sidecar 빌드
 
@@ -99,7 +99,7 @@ WINE_NATIVE_SERVER=yes scripts/build-wine-p3.sh all
 node scripts/build-d3dmetal-sidecar.mjs build/native-sidecar
 ```
 
-`WINE_P3_ROOT`로 새 빌드 디렉터리를 지정할 수 있으며 기본값은 `build/wine-p3-current`입니다. `host/`와 provenance에는 실제 Wine 소스가 기록됩니다. sidecar 산출물에는 dylib과 소스 해시 manifest가 포함됩니다. 비동기 PSO single-flight owner, FSR 실행 슬롯 반납과 FG 재사용 slot은 Rust crate `d3dmetal-sidecar/state/`로 구현해 정적 링크하며, manifest에 툴체인과 라이브러리 해시를 기록합니다. 기존 빌드 디렉터리가 있다는 사실만으로 현재 소스의 빌드가 검증되지는 않습니다.
+`WINE_P3_ROOT`로 새 빌드 디렉터리를 지정할 수 있으며 기본값은 `build/wine-p3-current`입니다. `host/`와 provenance에는 실제 Wine 소스가 기록됩니다. sidecar 산출물에는 dylib과 소스 해시 manifest가 포함됩니다. 비동기 PSO single-flight owner, 저지연 limiter, FSR 실행 슬롯 반납과 FG 재사용 slot은 Rust crate `d3dmetal-sidecar/state/`로 구현해 정적 링크하며, manifest에 툴체인과 라이브러리 해시를 기록합니다. 기존 빌드 디렉터리가 있다는 사실만으로 현재 소스의 빌드가 검증되지는 않습니다.
 
 staging 요약은 `native_build_manifest.d3dmetal.hookCount`에서 실제 훅 수를 읽습니다.
 

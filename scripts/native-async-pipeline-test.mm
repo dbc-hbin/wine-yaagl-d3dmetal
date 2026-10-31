@@ -192,24 +192,24 @@ void presentEpochFixture() {
     member(31, false, false); // Worker completion cannot clear this thread's pair.
 
     enabled = false;
-    for (bool generated : {false, true}) {
+    for (bool onlyGenerated : {false, true}) {
         yaagl::latency::Limiter limiter(true);
         int device;
-        presentationHistory().mark({external, 1, 32, generated});
-        auto old = limiter.begin(&device, native.data(),
-            !presentationHistory().hasFrameGeneration(external));
-        assert(!limiter.enabled(&device)); // Actual FG remains excluded.
+        // Interpolated member first, then the real member of one frame.
+        presentationHistory().mark({external, 1, 32, true, onlyGenerated});
+        assert(presentationHistory().closesFrame(external) == onlyGenerated);
+        auto generated = limiter.begin(&device, native.data(),
+            presentationHistory().closesFrame(external));
         call(native.data(), {}, false);
-        limiter.finish(old, true);
+        limiter.finish(generated, true);
         limiter.complete(native.data());
-        limiter.retire(native.data());
-        limiter.destroy(&device);
-
-        // Reuse both native addresses without FG on the same rendering thread.
-        auto reused = limiter.begin(&device, native.data(),
-            !presentationHistory().hasFrameGeneration(external));
-        assert(limiter.enabled(&device));
-        limiter.finish(reused, true);
+        presentationHistory().mark({external, 1, 32, false});
+        assert(presentationHistory().closesFrame(external));
+        assert(presentationHistory().closesFrame(otherExternal)); // Unmarked Present closes a frame.
+        auto real = limiter.begin(&device, native.data(), presentationHistory().closesFrame(external));
+        call(native.data(), {}, false);
+        limiter.finish(real, true);
+        assert(limiter.enabled(&device)); // FG no longer disables pacing.
         limiter.complete(native.data());
         limiter.retire(native.data());
         limiter.destroy(&device);

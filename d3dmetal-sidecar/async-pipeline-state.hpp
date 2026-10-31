@@ -93,8 +93,11 @@ class PresentationHistory final {
 public:
     void mark(PresentFrame frame) noexcept { pending_ = frame; }
 
-    bool hasFrameGeneration(void* swapchain) const noexcept {
-        return pending_.swapchain == swapchain && pending_.source != 0;
+    // An interpolated Present before its real member is GPU work of the
+    // same simulation frame; every other Present closes one.
+    bool closesFrame(void* swapchain) const noexcept {
+        return pending_.swapchain != swapchain || !pending_.source ||
+               !pending_.generated || pending_.onlyGenerated;
     }
 
     PresentFrame take(void* swapchain) noexcept {

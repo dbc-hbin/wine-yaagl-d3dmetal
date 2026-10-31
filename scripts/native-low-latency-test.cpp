@@ -134,13 +134,20 @@ static void ambiguousPresent() {
         assert(f.limiter.sleep(&f.device));
         assert(f.limiter.sleep(&f.device));
         auto waiting = f.blocked();
+        // An interpolated Present and its real member are one simulation frame.
         auto generated = f.limiter.begin(&f.device, &f.chain, false);
-        ready(waiting);
-        assert(!waiting.get());
-        assert(!f.limiter.enabled(&f.device));
-        assert(f.limiter.snapshot(&f.device).reservations == 0);
         f.limiter.finish(generated, true);
+        auto real = f.limiter.begin(&f.device, &f.chain);
+        f.limiter.finish(real, true);
+        assert(f.limiter.enabled(&f.device));
+        assert(f.limiter.snapshot(&f.device).reservations == 1);
         f.limiter.complete(&f.chain);
+        // Capacity is two frames of two Presents: one retired Present is not a frame.
+        assert(waiting.wait_for(0s) == std::future_status::timeout);
+        f.limiter.complete(&f.chain);
+        ready(waiting);
+        assert(waiting.get());
+        assert(f.limiter.snapshot(&f.device).reservations == 2);
     }
     {
         Fixture f;
@@ -416,10 +423,46 @@ static void forcedCancellationAndIsolation() {
         ready(waiting);
         assert(waiting.get());
         f.limiter.complete(&f.chain);
+        // Forced pacing keeps FG active; the interpolated member never waits.
         auto generated = f.limiter.begin(&f.device, &f.chain, false);
         f.limiter.finish(generated, true);
-        assert(!f.limiter.enabled(&f.device)); // Force does not override known FG exclusion.
+        assert(f.limiter.enabled(&f.device));
         f.limiter.complete(&f.chain);
+    }
+}
+
+static void transientInvalidationRecovers() {
+    for (unsigned cause = 0; cause < 3; ++cause) {
+        Fixture f;
+        assert(f.limiter.sleep(&f.device));
+        auto inFlight = f.limiter.begin(&f.device, &f.chain);
+        f.limiter.finish(inFlight, true);
+        if (cause == 0) f.limiter.exclude(&f.device); // OOB marker.
+        if (cause == 1) {
+            assert(f.limiter.sleep(&f.device));
+            f.limiter.testPresent(&f.device);
+            assert(!f.limiter.sleep(&f.device)); // TEST without a real Present.
+        }
+        if (cause == 2) { // Present without a reservation.
+            auto unmatched = f.limiter.begin(&f.device, &f.chain);
+            f.limiter.finish(unmatched, true);
+        }
+        assert(!f.limiter.enabled(&f.device));
+        assert(!f.limiter.sleep(&f.device));
+        // Earlier work retiring alone is not enough: two later Presents must retire too.
+        while (f.limiter.snapshot(&f.device).pending) f.limiter.complete(&f.chain);
+        for (unsigned frame = 0; frame < 2; ++frame) {
+            assert(!f.limiter.enabled(&f.device));
+            auto unpaced = f.limiter.begin(&f.device, &f.chain);
+            f.limiter.finish(unpaced, true);
+            f.limiter.complete(&f.chain);
+        }
+        assert(f.limiter.enabled(&f.device));
+        assert(f.limiter.sleep(&f.device));
+        auto paced = f.limiter.begin(&f.device, &f.chain);
+        f.limiter.finish(paced, true);
+        f.limiter.complete(&f.chain);
+        assert(f.limiter.enabled(&f.device));
     }
 }
 
@@ -434,4 +477,5 @@ int main() {
     forcedReflexHandoff();
     forcedInitialHandoffWithoutReservation();
     forcedCancellationAndIsolation();
+    transientInvalidationRecovers();
 }

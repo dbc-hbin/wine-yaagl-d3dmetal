@@ -140,9 +140,9 @@ std::int32_t __attribute__((ms_abi)) present(void* swapchain, unsigned interval,
         return call(swapchain, interval, flags, params);
     }
     // Pinned native swapchain owns a D3DMDevice at +0x20. Public COM is +0x10.
-    const bool eligible = !pso::async_pipeline::presentationHistory().hasFrameGeneration(
+    const bool closesFrame = pso::async_pipeline::presentationHistory().closesFrame(
         static_cast<std::uint8_t*>(swapchain) + 0x10);
-    auto token = limiter().begin(field<void*>(swapchain, 0x20), swapchain, eligible);
+    auto token = limiter().begin(field<void*>(swapchain, 0x20), swapchain, closesFrame);
     const auto before = field<std::uint64_t>(swapchain, 0x120);
     const auto result = call(swapchain, interval, flags, params);
     limiter().finish(token, result >= 0 && field<std::uint64_t>(swapchain, 0x120) != before,

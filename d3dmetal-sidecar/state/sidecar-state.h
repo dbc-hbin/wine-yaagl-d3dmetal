@@ -33,6 +33,34 @@ void yaagl_async_state_wait(const yaagl_async_state* state);
 void yaagl_async_job_run(const yaagl_async_job* job);
 void yaagl_async_job_release(yaagl_async_job* job);
 
+typedef struct yaagl_latency yaagl_latency;
+typedef struct yaagl_latency_present yaagl_latency_present;
+typedef struct yaagl_latency_snapshot {
+    bool active;
+    size_t pending;
+    size_t reservations;
+    size_t waiters;
+    size_t chains;
+    bool sleepCalled;
+    uint32_t sleepIntervalUs;
+} yaagl_latency_snapshot;
+
+yaagl_latency* yaagl_latency_create(bool force);
+void yaagl_latency_destroy(yaagl_latency* limiter);
+void yaagl_latency_configure(const yaagl_latency* limiter, void* device, bool enabled);
+bool yaagl_latency_enabled(const yaagl_latency* limiter, void* device);
+bool yaagl_latency_sleep(const yaagl_latency* limiter, void* device);
+void yaagl_latency_exclude(const yaagl_latency* limiter, void* device);
+void yaagl_latency_test_present(const yaagl_latency* limiter, void* device);
+yaagl_latency_present* yaagl_latency_begin(const yaagl_latency* limiter, void* device, void* swapchain, bool closes_frame);
+void yaagl_latency_finish(const yaagl_latency* limiter, const yaagl_latency_present* token, bool advanced, bool allow_wait);
+void yaagl_latency_token_release(yaagl_latency_present* token);
+void yaagl_latency_complete(const yaagl_latency* limiter, void* swapchain);
+void yaagl_latency_retire(const yaagl_latency* limiter, void* swapchain);
+void yaagl_latency_destroy_device(const yaagl_latency* limiter, void* device);
+yaagl_latency_snapshot yaagl_latency_read_snapshot(const yaagl_latency* limiter, void* device);
+bool yaagl_latency_wait_for_waiters(const yaagl_latency* limiter, void* device, size_t count, uint64_t timeout_ms);
+
 /* Completion-driven retirement of recorded FSR executions (state/src/transport.rs). */
 typedef struct yaagl_transport_store yaagl_transport_store;
 typedef struct yaagl_transport_slot yaagl_transport_slot;

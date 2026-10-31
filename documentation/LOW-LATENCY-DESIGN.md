@@ -1,6 +1,6 @@
 # Low-latency scheduling for Wine / GPTK 4 beta 3
 
-Status: cooperative and forced fixed-two modes implemented; adaptive controller and AMD adapters remain proposals. Investigation date: 2026-10-27.
+Status: cooperative and forced two-frame modes implemented, with LatencyFleX pacing of cooperative Sleep (section 1); full frame-record attribution and AMD adapters remain proposals. Investigation date: 2026-10-27.
 Target: this Wine 11.20 tree, Apple Silicon/Rosetta, pinned GPTK 4 beta 3.
 The investigation and implementation validation use isolated runtime copies and prefixes. No installed runtime or game prefix is modified.
 
@@ -42,6 +42,28 @@ The balanced normal-Present benchmark ran four OFF and four ON trials at each of
 The throughput change was -0.021%, with overlapping run ranges. All 5,744 instrumented measured frames had valid timing/mapping and no reported GPU errors. At the input marker, earlier unfinished GPU Presents fell from at most three to at most one, leaving room for the newly admitted frame. Light-workload throughput ranges also overlapped; no FPS improvement is claimed. Timing uses actual Metal4 feedback and the paired mach-continuous/CACurrentMediaTime offset, not the runtime's zero D3D12 timestamp-query values.
 
 After the TEST-only fix, the final 450-frame GPU-bound confirmation gave 51.636 FPS and 38.35 ms marker-to-GPU completion, with valid mapping and zero reported GPU errors. Public DX11 checks cover exact pixels, TEST-then-real Present, TEST-only wakeup, IUnknown alias identity, resize, mode/error handling and repeated device teardown. OOB exclusion and combined async/latency passed public D3D12 smoke runs. Actual FFX game presentation and physical input-to-photon improvement have not been established.
+
+### Implemented adaptive and FG increment
+
+Capacity is counted in simulation frames. A frame closes at its real Present, or at the generated Present in only-generated mode; an interpolated Present before the real one is GPU work of the same frame (`PresentationHistory::closesFrame`). FG therefore no longer disables pacing, and forced pacing waits only at a frame-closing Present.
+
+Within the two-frame cap, cooperative Sleep takes one LatencyFleX `GetWaitTarget` per admitted frame and calls `BeginFrame` once, from a Rust port of the pinned core (`state/src/latencyflex.rs`, Apache-2.0 attribution retained). The frame-closing Present carries that frame's sequence, and its completion receipt feeds `EndFrame` on the same monotonic clock. It waits only while a frame is in flight, and never past that frame's expected completion, its Present begin plus the last measured Present-to-completion receipt time, less the last frame's measured admission-to-Present CPU time. A first cap projected from the controller's throughput estimate overslept by about one frame interval on the light workload and idled the GPU; it was replaced by this measured one. Cancellation during the wait, settings changes, retirement and invalidation reset the controller generation, and stale completions are ignored. This is the explicit Sleep -> Present association of section 4, not the full frame-record and marker state machine; minimum-interval requests remain unsupported.
+
+Invalidation is no longer permanent. It suspends pacing until every Present begun so far, plus two more, has retired. A per-frame cause, such as continual OOB markers, keeps moving that boundary.
+
+In a deterministic model with in-order completion reported only once it happened (`latencyflex::tests`), GPU-bound 2 ms CPU / 20 ms GPU frames keep a 20.000 ms interval while admission-to-completion falls from 40.00 ms (fixed two) to 22.82 ms, and 4/16 ms frames fall from 32.00 ms to 20.66 ms. CPU-bound 16/4 ms and balanced 8/8 ms frames are unchanged. These are model results, not game measurements.
+
+The archived public D3D12 frame probe (`build/low-latency-limit2/probe-sources.json`, 1280x720, 90 warmup + 360 frames, Reflex Sleep before input) compared the committed C++ fixed-two sidecar with this one in the same counterbalanced order, four runs each per workload. Both runtimes are the same Wine and D3DMetal build and differ only in the sidecar dylib. Four-run medians:
+
+| Workload | Measurement | Fixed two | Predictive |
+|---|---|---:|---:|
+| GPU-bound (≈19.6 ms GPU) | Marker to render GPU completion | 39.41 ms | 19.99 ms |
+| | Submit to GPU start | 19.60 ms | 0.29 ms |
+| | Render GPU throughput | 50.07 FPS | 49.16 FPS |
+| Light (≈0.8 ms GPU) | Marker to render GPU completion | 1.69 ms | 1.67 ms |
+| | Render GPU throughput | 274.3 FPS | 286.9 FPS |
+
+GPU-bound latency halves at a 1.8% throughput cost: the remaining sub-millisecond wake gap between frames. One fixed-two run (44.4 FPS) and one predictive run (41.7 FPS) slowed with their GPU time per frame rising alike, an external host effect excluded from neither median. Light-workload throughput ranges overlap; no FPS gain is claimed. All 5,744 measured frames had complete GPU mappings. Records: `build/latency-predictive/`.
 
 ## 2. Evidence and current behavior
 

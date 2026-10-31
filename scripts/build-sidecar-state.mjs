@@ -13,7 +13,8 @@ const target = "x86_64-apple-darwin";
 export const SIDECAR_STATE_SOURCES = [
   "d3dmetal-sidecar/state/Cargo.toml", "d3dmetal-sidecar/state/Cargo.lock",
   "d3dmetal-sidecar/state/sidecar-state.h", "d3dmetal-sidecar/state/src/lib.rs",
-  "d3dmetal-sidecar/state/src/async_pipeline.rs", "d3dmetal-sidecar/state/src/pool.rs",
+  "d3dmetal-sidecar/state/src/async_pipeline.rs", "d3dmetal-sidecar/state/src/latency.rs",
+  "d3dmetal-sidecar/state/src/latencyflex.rs", "d3dmetal-sidecar/state/src/pool.rs",
   "d3dmetal-sidecar/state/src/transport.rs",
   "scripts/build-sidecar-state.mjs",
 ];
