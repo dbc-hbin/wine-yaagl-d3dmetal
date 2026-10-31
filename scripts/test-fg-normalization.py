@@ -26,6 +26,16 @@ SOURCE = (ROOT / "dlls/amd_fidelityfx_framegeneration_dx12/main.c").read_text()
 SDK = ROOT / "d3dmetal-sidecar/third-party/fidelityfx/Kits/FidelityFX/framegeneration/include"
 
 
+def sidecar_state(directory):
+    """Build the Rust state crate into directory and return its static library."""
+    result = subprocess.run(
+        ("node", "--input-type=module", "-e",
+         "import { buildSidecarState } from " + repr(str(ROOT / "scripts/build-sidecar-state.mjs")) +
+         "; console.log(buildSidecarState(" + repr(str(directory)) + ").library)"),
+        check=True, capture_output=True, text=True)
+    return (result.stdout.strip().splitlines()[-1],)
+
+
 def section(start, end):
     begin = SOURCE.index(start)
     return SOURCE[begin:SOURCE.index(end, begin)]
@@ -5264,7 +5274,7 @@ class FrameGenerationNormalizationTest(unittest.TestCase):
             subprocess.run(("xcrun", "clang++", "-arch", "x86_64", "-O2", "-std=c++20", "-fno-objc-arc",
                             "-I", str(native), "-I", str(directory), str(source),
                             *(str(native / file) for file in ("metalfx-backend.mm",
-                              "d3dmetal-transport.mm")),
+                              "d3dmetal-transport.mm")), *sidecar_state(directory),
                             "-framework", "Foundation", "-framework", "Metal",
                             "-framework", "MetalFX", "-Wl,-adhoc_codesign", "-o", str(binary)), check=True)
             subprocess.run((str(binary),), check=True)
@@ -5281,7 +5291,7 @@ class FrameGenerationNormalizationTest(unittest.TestCase):
             subprocess.run(("xcrun", "clang++", "-arch", "x86_64", "-O2", "-std=c++20", "-fno-objc-arc",
                             "-I", str(native), "-I", str(directory), str(source),
                             *(str(native / file) for file in ("metalfx-backend.mm",
-                              "d3dmetal-transport.mm")),
+                              "d3dmetal-transport.mm")), *sidecar_state(directory),
                             "-framework", "Foundation", "-framework", "Metal",
                             "-framework", "MetalFX", "-Wl,-adhoc_codesign", "-o", str(binary)), check=True)
             subprocess.run((str(binary),), check=True)
@@ -5307,7 +5317,7 @@ class FrameGenerationNormalizationTest(unittest.TestCase):
                             "-I", str(native), "-I", str(directory), str(source),
                             str(producer_object),
                             *(str(native / file) for file in ("metalfx-backend.mm",
-                              "d3dmetal-transport.mm")),
+                              "d3dmetal-transport.mm")), *sidecar_state(directory),
                             "-framework", "Foundation", "-framework", "Metal",
                             "-framework", "MetalFX", "-Wl,-adhoc_codesign", "-o", str(binary)), check=True)
             subprocess.run((str(binary),), check=True)
@@ -5333,7 +5343,7 @@ class FrameGenerationNormalizationTest(unittest.TestCase):
                             "-g", "-I", str(native), "-I", str(directory), str(source),
                             str(producer_object),
                             *(str(native / file) for file in ("metalfx-backend.mm",
-                              "d3dmetal-transport.mm")),
+                              "d3dmetal-transport.mm")), *sidecar_state(directory),
                             "-framework", "Foundation", "-framework", "Metal",
                             "-framework", "MetalFX", "-Wl,-adhoc_codesign", "-o", str(binary)), check=True)
             subprocess.run((str(binary),), check=True)
@@ -5360,7 +5370,7 @@ class FrameGenerationNormalizationTest(unittest.TestCase):
                             "-I", str(native), "-I", str(directory), str(source),
                             str(producer_object),
                             *(str(native / file) for file in ("metalfx-backend.mm",
-                              "d3dmetal-transport.mm")),
+                              "d3dmetal-transport.mm")), *sidecar_state(directory),
                             "-framework", "Foundation", "-framework", "Metal",
                             "-framework", "MetalFX", "-Wl,-adhoc_codesign", "-o", str(binary)), check=True)
             subprocess.run((str(binary),), check=True)
@@ -5377,7 +5387,7 @@ class FrameGenerationNormalizationTest(unittest.TestCase):
             subprocess.run(("xcrun", "clang++", "-arch", "x86_64", "-std=c++20", "-fno-objc-arc",
                             "-I", str(native), "-I", str(directory), str(source),
                             *(str(native / file) for file in ("metalfx-backend.mm",
-                              "d3dmetal-transport.mm")),
+                              "d3dmetal-transport.mm")), *sidecar_state(directory),
                             "-framework", "Foundation", "-framework", "Metal",
                             "-framework", "MetalFX", "-Wl,-adhoc_codesign", "-o", str(binary)), check=True)
             subprocess.run((str(binary),), check=True)
@@ -5394,7 +5404,7 @@ class FrameGenerationNormalizationTest(unittest.TestCase):
             subprocess.run(("xcrun", "clang++", "-arch", "x86_64", "-std=c++20", "-fno-objc-arc",
                             "-I", str(native), "-I", str(directory), str(source),
                             *(str(native / file) for file in ("metalfx-backend.mm",
-                              "d3dmetal-transport.mm")),
+                              "d3dmetal-transport.mm")), *sidecar_state(directory),
                             "-framework", "Foundation", "-framework", "Metal",
                             "-framework", "MetalFX", "-Wl,-adhoc_codesign", "-o", str(binary)), check=True)
             subprocess.run((str(binary),), check=True)

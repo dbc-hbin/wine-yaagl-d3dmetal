@@ -8,6 +8,16 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "d3dmetal-sidecar"
 
+
+def sidecar_state(directory):
+    """Build the Rust state crate into directory and return its static library."""
+    result = subprocess.run(
+        ("node", "--input-type=module", "-e",
+         "import { buildSidecarState } from " + repr(str(ROOT / "scripts/build-sidecar-state.mjs")) +
+         "; console.log(buildSidecarState(" + repr(str(directory)) + ").library)"),
+        check=True, capture_output=True, text=True)
+    return (result.stdout.strip().splitlines()[-1],)
+
 SOURCE = r'''
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -275,6 +285,7 @@ def main():
             str(NATIVE / "metalfx-backend.mm"),
             str(NATIVE / "fsr-framegeneration.mm"),
             str(NATIVE / "d3dmetal-transport.mm"),
+            *sidecar_state(directory),
             "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
             "-o", str(binary)), check=True)
         subprocess.run((str(binary),), check=True)

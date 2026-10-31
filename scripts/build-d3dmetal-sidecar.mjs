@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { D3DMETAL_SIDECAR_PATCHED_PAYLOAD_SHA256 } from "./d3dmetal-sidecar-patch.mjs";
 import { buildFsrKernels } from "./build-fsr-kernels.mjs";
+import { SIDECAR_STATE_SOURCES, buildSidecarState } from "./build-sidecar-state.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const output = process.argv[2];
@@ -44,6 +45,7 @@ const sourcePaths = [
   "scripts/build-d3dmetal-sidecar.mjs", "scripts/d3dmetal-sidecar-patch.mjs",
   "scripts/generate-b3-sidecar-layout.mjs",
   "scripts/build-fsr-kernels.mjs",
+  ...SIDECAR_STATE_SOURCES,
 ];
 const sources = sourcePaths.map((path) => ({
   path, sha256: createHash("sha256").update(readFileSync(resolve(root, path))).digest("hex"),
@@ -99,6 +101,7 @@ const header = [
 mkdirSync(outputDirectory, { recursive: true });
 writeFileSync(resolve(outputDirectory, "layout.hpp"), header);
 const metalLibrary = buildFsrKernels(outputDirectory);
+const sidecarState = buildSidecarState(outputDirectory);
 const compilerLookup = spawnSync("xcrun", ["--find", "clang++"], { encoding: "utf8" });
 if (compilerLookup.status !== 0) throw new Error(compilerLookup.stderr || "clang++ unavailable");
 const compiler = compilerLookup.stdout.trim();
@@ -115,6 +118,7 @@ const compileArgs = [
   "-dynamiclib", "-pthread", "-framework", "Foundation", "-framework", "Metal", "-framework", "QuartzCore", "-framework", "MetalFX",
   "-I", sourceDirectory, "-I", outputDirectory,
   ...sourcePaths.filter(path => /\.(?:mm|cpp)$/.test(path)).map(path => resolve(root, path)),
+  sidecarState.library,
   "-Wl,-install_name,@rpath/libD3DMetalSidecar.dylib", "-o", modulePath,
 ];
 const compiled = spawnSync(compiler, compileArgs, { cwd: root, stdio: "inherit" });
@@ -166,6 +170,7 @@ const manifest = {
   compiler: { path: compiler, version: compilerVersion.stdout.trim(), sdkPath },
   compileArgs,
   metalLibrary,
+  sidecarState: sidecarState.manifest,
   module: {
     file: "libD3DMetalSidecar.dylib",
     sha256: createHash("sha256").update(readFileSync(modulePath)).digest("hex"),

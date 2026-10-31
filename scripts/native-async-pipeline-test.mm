@@ -711,6 +711,18 @@ int main() {
         enabled = false;
     }
 
+    // The lock-free Ready path must still honor stop(): a retiring owner never
+    // hands out a cached variant.
+    {
+        State owner([&](Key) -> void* { return &nativePipeline; }, [](std::function<void()> job) { job(); });
+        assert(owner.request({1, 1}, false).pipeline == &nativePipeline);
+        assert(owner.request({1, 1}, true).status == Status::Ready);
+        owner.stop();
+        assert(owner.request({1, 1}, true).status == Status::Failed);
+        assert(owner.request({1, 1}, false).status == Status::Failed);
+        owner.wait();
+    }
+
     dx12SafetyFixture();
     Recurrence history;
     for (unsigned i = 0; i != 100; ++i) history.observe(1);

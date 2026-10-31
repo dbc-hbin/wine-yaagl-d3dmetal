@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { buildSidecarState } from "./build-sidecar-state.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 test("production transport retires completed executions and preserves recorded and unsubmitted work", () => {
@@ -19,13 +20,15 @@ test("production transport retires completed executions and preserves recorded a
     // Compile the exact production bodies, including the Objective-C++ ivar,
     // rather than a model of optional initialization or .cxx_destruct.
     writeFileSync(join(output, "transport-owner-production.inc"),
-      `namespace yaagl::pso::d3dmetal {\nnamespace {\n${capacity}\n${uses}\n${load}\n${owner}\n`);
+      `#include "state/sidecar-state.h"\nnamespace yaagl::pso::d3dmetal {\nnamespace {\n${capacity}\n${uses}\n${load}\n${owner}\n`);
+    // Slot retirement is implemented by the Rust state crate; link the real one.
+    const { library } = buildSidecarState(output);
     const executable = join(output, "transport-owner");
     const build = spawnSync("xcrun", ["clang++", "-arch", "x86_64", "-std=c++20",
       "-fno-objc-arc", "-fobjc-exceptions", "-fblocks", "-Wall", "-Wextra", "-Werror",
       "-framework", "Foundation", "-framework", "Metal",
       "-I", output, "-I", join(root, "d3dmetal-sidecar"),
-      join(root, "scripts/native-transport-owner-test.mm"), "-o", executable],
+      join(root, "scripts/native-transport-owner-test.mm"), library, "-o", executable],
       { encoding: "utf8", timeout: 120000 });
     assert.equal(build.status, 0, build.stderr || build.error?.message);
     const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30000 });

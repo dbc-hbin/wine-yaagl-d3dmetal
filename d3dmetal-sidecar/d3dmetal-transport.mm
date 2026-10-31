@@ -2,8 +2,7 @@
 #include "../include/yaagl_d3dmetal_native.hpp"
 #import "metalfx-backend.hpp"
 #import "fsr-framegeneration.hpp"
-
-#import <Foundation/Foundation.h>
+#include "state/sidecar-state.h"
 #import <Metal/Metal.h>
 #import <objc/message.h>
 
@@ -358,96 +357,47 @@ using ExecutionLeaseFor = std::conditional_t<
     std::shared_ptr<const metalfx::ExecutionLease>,
     std::shared_ptr<const fsr::framegeneration::ExecutionLease>>;
 
-struct ExecutionSlot;
-
-struct ExecutionLeaseStore {
-    std::mutex mutex;
-    std::vector<std::shared_ptr<ExecutionSlot>> slots;
-
-    void retain(const std::shared_ptr<ExecutionSlot>& slot) {
-        std::lock_guard lock(mutex);
-        slots.push_back(slot);
-    }
-    void retire(const ExecutionSlot* slot) noexcept {
-        std::lock_guard lock(mutex);
-        std::erase_if(slots, [slot](const auto& value) { return value.get() == slot; });
-    }
-};
-
-struct ExecutionSlot {
+// The recorded lease for one execution. The Rust registry
+// (state/src/transport.rs) owns its lifetime: retire releases the GPU
+// resources once, destroy frees the box after the last slot reference.
+struct LeaseBox {
     using Lease = std::variant<std::shared_ptr<const metalfx::ExecutionLease>,
                                std::shared_ptr<const fsr::framegeneration::ExecutionLease>>;
-    Lease lease;
     std::mutex mutex;
-    std::weak_ptr<ExecutionLeaseStore> owner;
-    void* commandBuffer;
+    Lease lease;
 
-    ExecutionSlot(Lease initial, const std::shared_ptr<ExecutionLeaseStore>& store,
-                  void* buffer) noexcept
-        : lease(std::move(initial)), owner(store), commandBuffer(buffer) {}
-
-    void retire() noexcept {
+    static void retire(void* context) noexcept {
+        auto* box = static_cast<LeaseBox*>(context);
+        Lease released;
         {
-            std::lock_guard lock(mutex);
-            std::visit([](auto& value) { value.reset(); }, lease);
+            std::lock_guard lock(box->mutex);
+            std::swap(released, box->lease);
         }
-        if (auto store = owner.lock()) store->retire(this);
+        // Lease destructors return Metal resources to pools outside the box lock.
     }
+    static void destroy(void* context) noexcept { delete static_cast<LeaseBox*>(context); }
 };
 
-std::mutex gPendingLock;
-std::unordered_map<void*, std::vector<std::weak_ptr<ExecutionSlot>>> gPending;
-std::atomic<bool> gPendingNonempty{false};
-
-void unregisterSlot(const ExecutionSlot* slot) noexcept {
-    std::lock_guard lock(gPendingLock);
-    const auto found = gPending.find(slot->commandBuffer);
-    if (found == gPending.end()) return;
-    std::erase_if(found->second, [slot](const auto& weak) {
-        const auto value = weak.lock();
-        return !value || value.get() == slot;
-    });
-    if (found->second.empty()) gPending.erase(found);
-    gPendingNonempty.store(!gPending.empty(), std::memory_order_release);
-}
-
-std::shared_ptr<ExecutionSlot> reserveExecutionSlot(
-    const std::shared_ptr<ExecutionLeaseStore>& owner, void* buffer, ExecutionSlot::Lease initial) {
-    auto slot = std::make_shared<ExecutionSlot>(std::move(initial), owner, buffer);
-    owner->retain(slot);
-    try {
-        std::lock_guard lock(gPendingLock);
-        gPending[buffer].emplace_back(slot);
-        gPendingNonempty.store(true, std::memory_order_release);
-    } catch (...) {
-        unregisterSlot(slot.get());
-        owner->retire(slot.get());
-        throw;
+// One strong slot reference held while the backend encodes into its lease.
+class ReservedSlot {
+    const yaagl_transport_slot* slot_;
+public:
+    LeaseBox* box;
+    ReservedSlot(const yaagl_transport_store* store, void* buffer, LeaseBox::Lease initial)
+        : slot_(nullptr), box(new LeaseBox{{}, std::move(initial)}) {
+        slot_ = yaagl_transport_reserve(store, buffer,
+            {box, &LeaseBox::retire, &LeaseBox::destroy});
     }
-    return slot;
-}
-
-void retireCompletedBuffer(void* buffer) noexcept {
-    std::vector<std::weak_ptr<ExecutionSlot>> completed;
-    {
-        std::lock_guard lock(gPendingLock);
-        const auto found = gPending.find(buffer);
-        if (found == gPending.end()) return;
-        completed = std::move(found->second);
-        gPending.erase(found);
-        gPendingNonempty.store(!gPending.empty(), std::memory_order_release);
-    }
-    // Destructors return Metal resources to their pools. Never run them while
-    // holding the registry lock, or retain a raw recorded-owner pointer.
-    for (const auto& weak : completed)
-        if (auto slot = weak.lock()) slot->retire();
-}
+    ~ReservedSlot() { yaagl_transport_slot_release(slot_); }
+    ReservedSlot(const ReservedSlot&) = delete;
+    ReservedSlot& operator=(const ReservedSlot&) = delete;
+};
 
 using CompleteExecute = void (*)(void*);
 std::atomic<CompleteExecute> gCompleteExecute;
 
 void completeExecute(void* completion) {
-    if (gPendingNonempty.load(std::memory_order_acquire)) {
+    if (yaagl_transport_has_pending()) {
         // beta3 DoExecute::$_2::operator() at 0x16f0d0 is invoked by GPU
         // feedback. Its capture contains worker +0 and ExecuteCommand +0x10.
         // EncodeExecute begins/re-encodes each submission's buffer; the
@@ -456,7 +406,7 @@ void completeExecute(void* completion) {
         if (loadAt<std::uint8_t>(worker, 0x1a) == 1) {
             const auto command = loadAt<void*>(completion, 0x10);
             @autoreleasepool {
-                retireCompletedBuffer(loadAt<void*>(command, 0xa8));
+                yaagl_transport_retire_buffer(loadAt<void*>(command, 0xa8));
             }
         }
     }
@@ -467,7 +417,7 @@ struct OwnerState {
     PreparedWork prepared;
     // Recorded inputs remain allocator-owned. Completed executions retire
     // independently; unsubmitted or partially encoded work keeps this fallback.
-    std::shared_ptr<ExecutionLeaseStore> leases = std::make_shared<ExecutionLeaseStore>();
+    const yaagl_transport_store* leases = yaagl_transport_store_create();
     std::mutex leaseLock;
     std::array<id, kMaxResources> textures{};
     std::array<id, kMaxResources> buffers{};
@@ -494,10 +444,7 @@ struct OwnerState {
     }
 
     ~OwnerState() {
-        {
-            std::lock_guard lock(leases->mutex);
-            for (const auto& slot : leases->slots) unregisterSlot(slot.get());
-        }
+        yaagl_transport_store_close(leases);
         for (std::size_t i = 0; i < textureCount; ++i)
             (textures[i] ? [textures[i] release] : [buffers[i] release]);
     }
@@ -518,10 +465,9 @@ struct OwnerState {
                 if constexpr (std::is_same_v<T, std::monostate>) return false;
                 else {
                     using FrameLease = ExecutionLeaseFor<T>;
-                    auto slot = reserveExecutionSlot(
-                        leases, commandBuffer, ExecutionSlot::Lease{FrameLease{}});
-                    std::lock_guard slotLock(slot->mutex);
-                    FrameLease& lease = std::get<FrameLease>(slot->lease);
+                    ReservedSlot slot(leases, commandBuffer, LeaseBox::Lease{FrameLease{}});
+                    std::lock_guard slotLock(slot.box->mutex);
+                    FrameLease& lease = std::get<FrameLease>(slot.box->lease);
                     bool result;
                     if constexpr (std::is_same_v<T, std::shared_ptr<const metalfx::PreparedFrame>>)
                         result = frame && frame->encode(commandBuffer, fence, lease, &error);

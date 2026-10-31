@@ -66,7 +66,7 @@ DX11은 beta3의 기존 백그라운드 컴파일러와 원자적 미완료 작�
 
 오래된 subresource 이력 정리는 texture별 Present epoch당 한 번 수행합니다. DX11·DX12 이력 관측에는 registry shard 잠금 대신 texture별 잠금을 사용합니다. 같은 epoch에서 이미 관측을 마친 attachment 묶음은 스레드별 메모로 반복 기록을 생략하며, 이 메모는 associated-object 이력 조회보다 먼저 확인합니다. 메모는 texture나 history 대신 history별 수명 token과 원자적 변경 번호만 보관하고, history가 파괴되면 token이 무효화되어 texture 주소 재사용이 오래된 항목과 일치하지 않습니다. 매번 새로 조회한 history의 고유 식별값, 정확한 subresource key와 원자적 변경 번호를 확인하며 texture를 추가 보유하지 않습니다. 다른 스레드의 이력 초기화, texture 주소 재사용 또는 epoch 변경 시 다시 관측합니다. Cold draw의 생략 여부는 모든 attachment의 이력 잠금을 일정한 순서로 잡아 판정하며, 64개 이력 초과 시 초기화와 texture 소유 수명 규칙은 유지합니다.
 
-DX12는 정확히 일치하는 동적 key가 ready이고 owner의 미완료 작업이 없으면 생략 조건 검사를 건너뜁니다. 네이티브 draw와 target 이력 관측은 계속 수행해 이후 cold PSO의 반복 사용 판정을 유지합니다. 네이티브 PSO별 8칸짜리 스레드별 ready 캐시로, 준비된 PSO 몇 개를 번갈아 쓰는 draw와 네이티브 getter 호출이 registry와 owner 상태 잠금을 거치지 않습니다. 각 owner는 가장 최근의 정확한 ready key를 불변 record로 게시하므로 다른 ready PSO로 바뀔 때 owner 상태 mutex를 거치지 않으며, owner 안의 miss는 기존 key 검색을 사용합니다. 새 variant 등록이나 owner 정지는 owner revision을 올려, 작업 시작 또는 네이티브 PSO 해제 전에 캐시 항목과 게시 record를 무효화합니다. 미완료 owner는 기존 안전 조건과 unsafe draw의 owner 전체 대기를 유지합니다. DX11 전용 프로세스에서는 첫 managed DX12 PSO가 등록되기 전까지 공통 getter의 DX12 owner-map 잠금을 생략합니다. 등록 플래그는 PSO 해제 시 초기화하지 않으므로 두 API를 함께 쓰는 프로세스는 기존 owner 조회를 유지합니다.
+DX12는 정확히 일치하는 동적 key가 ready이고 owner의 미완료 작업이 없으면 생략 조건 검사를 건너뜁니다. 네이티브 draw와 target 이력 관측은 계속 수행해 이후 cold PSO의 반복 사용 판정을 유지합니다. 네이티브 PSO별 8칸짜리 스레드별 ready 캐시로, 준비된 PSO 몇 개를 번갈아 쓰는 draw와 네이티브 getter 호출이 registry와 owner 상태 잠금을 거치지 않습니다. 각 owner는 가장 최근의 정확한 ready key를 sequence 검증 슬롯으로 게시하며, 다른 variant가 컴파일 중이어도 ready variant 요청은 owner 상태 mutex 없이 반환합니다. owner 안의 miss는 기존 key 검색을 사용합니다. 새 variant 등록이나 owner 정지는 owner revision을 올려, 작업 시작 또는 네이티브 PSO 해제 전에 캐시 항목과 게시 슬롯을 무효화합니다. 미완료 owner는 기존 안전 조건과 unsafe draw의 owner 전체 대기를 유지합니다. DX11 전용 프로세스에서는 첫 managed DX12 PSO가 등록되기 전까지 공통 getter의 DX12 owner-map 잠금을 생략합니다. 등록 플래그는 PSO 해제 시 초기화하지 않으므로 두 API를 함께 쓰는 프로세스는 기존 owner 조회를 유지합니다.
 
 DX12의 UAV 판정은 원본 converter의 root-signature 파서를 재사용합니다. 비어 있는 shader binding mask만으로 쓰기가 없다고 추정하지 않습니다. 셰이더 변환·함수 로딩·reflection 생성은 여전히 동기입니다. Sidecar가 관리하는 DX12 작업은 graphics 생성자가 끝난 뒤 시작하고 네이티브 PSO 해제 전에 완료를 기다리며, DX11은 기존 네이티브 작업과 destructor 대기 절차를 유지합니다. PSO·root signature·command list·DX11 query registry는 네이티브 주소 기준 16개 shard로 나뉘어 각각 잠금을 가지므로, 서로 관계없는 객체가 프로세스 전역 잠금 하나에서 직렬화되지 않습니다. DX12 cold draw는 shard 조회로 pipeline owner를 보유하고 각 항목을 해당 shard 잠금 안에서 확인하며, draw 사이에 eligibility를 캐시하지 않습니다. 이 모드에서는 물체가 늦게 나타날 수 있습니다. target 반복 사용은 휴리스틱이지 모든 렌더링 의존성이 draw 누락을 허용한다는 증명은 아닙니다.
 
@@ -92,14 +92,14 @@ TEST 뒤 실제 Present가 이어지면 예약을 유지합니다. TEST만 수�
 
 ## Wine과 sidecar 빌드
 
-Xcode, Node.js, Python, LLVM MinGW, Bison과 x86_64 TLS/font/media 의존성이 필요합니다. `WINE_DEPS_ENV`에 의존성 환경 파일을, `WINE_MINGW_ROOT`에 설치된 LLVM MinGW 경로를 지정합니다. 다른 소스를 내려받는 대신 미커밋 변경을 포함한 현재 워크트리를 빌드합니다.
+Xcode, Node.js, Python, `x86_64-apple-darwin` 타깃을 설치한 Rust(`rustup target add x86_64-apple-darwin`), LLVM MinGW, Bison과 x86_64 TLS/font/media 의존성이 필요합니다. `WINE_DEPS_ENV`에 의존성 환경 파일을, `WINE_MINGW_ROOT`에 설치된 LLVM MinGW 경로를 지정합니다. 다른 소스를 내려받는 대신 미커밋 변경을 포함한 현재 워크트리를 빌드합니다.
 
 ```sh
 WINE_NATIVE_SERVER=yes scripts/build-wine-p3.sh all
 node scripts/build-d3dmetal-sidecar.mjs build/native-sidecar
 ```
 
-`WINE_P3_ROOT`로 새 빌드 디렉터리를 지정할 수 있으며 기본값은 `build/wine-p3-current`입니다. `host/`와 provenance에는 실제 Wine 소스가 기록됩니다. sidecar 산출물에는 dylib과 소스 해시 manifest가 포함됩니다. 기존 빌드 디렉터리가 있다는 사실만으로 현재 소스의 빌드가 검증되지는 않습니다.
+`WINE_P3_ROOT`로 새 빌드 디렉터리를 지정할 수 있으며 기본값은 `build/wine-p3-current`입니다. `host/`와 provenance에는 실제 Wine 소스가 기록됩니다. sidecar 산출물에는 dylib과 소스 해시 manifest가 포함됩니다. 비동기 PSO single-flight owner, FSR 실행 슬롯 반납과 FG 재사용 slot은 Rust crate `d3dmetal-sidecar/state/`로 구현해 정적 링크하며, manifest에 툴체인과 라이브러리 해시를 기록합니다. 기존 빌드 디렉터리가 있다는 사실만으로 현재 소스의 빌드가 검증되지는 않습니다.
 
 staging 요약은 `native_build_manifest.d3dmetal.hookCount`에서 실제 훅 수를 읽습니다.
 
@@ -181,7 +181,7 @@ Native FG 회귀 검사는 실제 Metal4 encoder의 첫 prepass pipeline binding
 
 FG Prepare와 Generate는 입력 snapshot과 생산 상태를 공유하고 각 recorded execution이 configuration을 소유하여 snapshot 복제와 별도 생산 상태 할당을 없앱니다. R32Float는 결합 depth/motion pipeline만 요구하고 다른 depth 형식은 분리 pipeline을 요구합니다. 필수 shader가 없으면 configuration을 거부하며 이후 재시도할 수 있습니다. 이름 있는 compute texture binding은 기존 Metal4 슬롯 초기화와 Legacy binding을 유지합니다.
 
-Metal4 FG는 측정한 렌더 1920x1080 → 출력 2560x1440 조합에서만 16x8 threadgroup을 사용하고, 다른 조합과 Legacy는 8x8을 유지합니다. 패스별 scatter shape는 측정 오차 범위여서 사용하지 않습니다. Context별 별도 idle slot에 depth snapshot, motion snapshot, scene texture를 각각 최대 하나 보관하며 device·format·크기·usage가 정확히 일치해야 재사용합니다. 공유 소유자가 기록된 producer·consumer와 execution lease 동안 snapshot을 유지하고, scene history는 현재 writer와 이전 history를 읽는 모든 reader가 소유합니다. 마지막 소유자가 해제된 뒤에만 반환하며 OFF/DESTROY 이전 세대의 늦은 반환은 epoch로 차단합니다.
+Metal4 FG는 측정한 렌더 1920x1080 → 출력 2560x1440 조합에서만 16x8 threadgroup을 사용하고, 다른 조합과 Legacy는 8x8을 유지합니다. 패스별 scatter shape는 측정 오차 범위여서 사용하지 않습니다. Context별 별도 idle slot에 depth snapshot, motion snapshot, scene texture를 각각 최대 하나 보관하며 device·format·크기·usage가 정확히 일치해야 재사용합니다. 공유 소유자가 기록된 producer·consumer와 execution lease 동안 snapshot을 유지하고, scene history는 현재 writer와 이전 history를 읽는 모든 reader가 소유합니다. 마지막 소유자가 해제된 뒤에만 반환하며 OFF/DESTROY 이전 세대의 늦은 반환은 epoch로 차단합니다. 이 slot과 scratch slot은 Rust epoch slot이며, 꺼내기·초기화·거절된 반환 모두 자원을 호출자에게 돌려주므로 Metal 객체는 slot 잠금 밖에서 해제됩니다.
 
 SR RCAS는 finish pass가 이미 읽은 중심 색상을 다시 사용하여 중복 읽기를 제거합니다. 이웃 픽셀의 가장자리 clamp, exposure 곱셈, sharpening 계산, transfer 변환과 출력 alpha는 유지합니다. Native 검사는 원점이 다른 활성 crop과 중앙 배치 padding을 float32 출력으로 비교하며 exposure, 모든 transfer 함수와 sharpness 양 끝값을 포함합니다.
 

@@ -337,15 +337,65 @@ struct Configuration {
 
 // Slots contain only retired allocations, never owners. Owners keep the slot
 // alive without keeping State alive; retirement never takes a State lock.
-struct TextureSlot {
-    std::mutex mutex;
-    std::uint64_t epoch = 0;
-    Object idle;
-    void clear() {
-        std::lock_guard lock(mutex);
-        ++epoch;
-        idle = {};
+// The Rust slot (state/src/pool.rs) owns the epoch and single idle item; every
+// removal hands the item back, so Metal objects are released after its lock.
+template<class Item>
+class RecycleSlot {
+public:
+    RecycleSlot() : slot_(yaagl_pool_create()) {}
+    ~RecycleSlot() { std::unique_ptr<Item>(static_cast<Item*>(yaagl_pool_destroy(slot_))); }
+    RecycleSlot(const RecycleSlot&) = delete;
+    RecycleSlot& operator=(const RecycleSlot&) = delete;
+
+    struct Taken {
+        std::unique_ptr<Item> item;
+        std::uint64_t epoch;
+    };
+    // Empties the slot; the caller keeps or drops the item outside the lock.
+    Taken take() {
+        const auto taken = yaagl_pool_take(slot_);
+        return {std::unique_ptr<Item>(static_cast<Item*>(taken.item)), taken.epoch};
     }
+    std::uint64_t epoch() const { return yaagl_pool_epoch(slot_); }
+    // A rejected item (stale epoch or occupied slot) is destroyed by the caller's unique_ptr.
+    void offer(std::uint64_t epoch, std::unique_ptr<Item>& item) {
+        if (item && yaagl_pool_offer(slot_, epoch, item.get())) item.release();
+    }
+    void clear() { std::unique_ptr<Item>(static_cast<Item*>(yaagl_pool_clear(slot_))); }
+
+    // Read-only diagnostic view used by regression tests.
+    struct IdleView {
+        const RecycleSlot* owner;
+        Item* get() const { return static_cast<Item*>(yaagl_pool_peek(owner->slot_)); }
+        Item* operator->() const { return get(); }
+        explicit operator bool() const { return get() != nullptr; }
+        bool operator!() const { return get() == nullptr; }
+    };
+    const IdleView idle{this};
+
+private:
+    yaagl_pool_slot* slot_;
+};
+
+// A retired texture keeps its retaining wrapper while idle in a slot.
+struct IdleTexture {
+    Object texture;
+    // Test views compare idle identities with get().
+    id get() const noexcept { return texture.get(); }
+};
+
+class TextureSlot : public RecycleSlot<IdleTexture> {
+public:
+    struct TextureView {
+        const TextureSlot* owner;
+        id get() const {
+            auto* idle = owner->RecycleSlot<IdleTexture>::idle.get();
+            return idle ? idle->get() : nil;
+        }
+        explicit operator bool() const { return get() != nil; }
+        bool operator!() const { return get() == nil; }
+    };
+    const TextureView idle{this};
 };
 
 struct TextureOwner {
@@ -354,9 +404,8 @@ struct TextureOwner {
     std::uint64_t epoch = 0;
     ~TextureOwner() {
         if (!slot || !texture) return;
-        std::lock_guard lock(slot->mutex);
-        if (epoch == slot->epoch && !slot->idle)
-            slot->idle = std::move(texture);
+        auto idle = std::make_unique<IdleTexture>(IdleTexture{std::move(texture)});
+        slot->offer(epoch, idle);
     }
 };
 
@@ -367,13 +416,13 @@ std::shared_ptr<TextureOwner> acquireTexture(
     auto result = std::make_shared<TextureOwner>();
     if (recycle) {
         result->slot = slot;
-        std::lock_guard lock(slot->mutex);
-        result->epoch = slot->epoch;
-        auto cached = (id<MTLTexture>)slot->idle.get();
+        auto taken = slot->take();
+        result->epoch = taken.epoch;
+        auto cached = taken.item ? (id<MTLTexture>)taken.item->texture.get() : nil;
         if (cached && cached.device == device && cached.pixelFormat == format &&
             cached.width == width && cached.height == height && cached.usage == usage)
-            result->texture = std::move(slot->idle);
-        slot->idle = {};
+            result->texture = std::move(taken.item->texture);
+        // An incompatible idle texture is released here, outside the slot lock.
     }
     if (!result->texture)
         result->texture = privateTexture(device, format, width, height, usage);
@@ -402,16 +451,7 @@ struct Scratch {
     Object ui, depth, motion, output, distortion, parameters, argumentTable, residency;
 };
 
-struct ScratchSlot {
-    std::mutex mutex;
-    std::uint64_t epoch = 0;
-    std::unique_ptr<Scratch> idle;
-    void clear() {
-        std::lock_guard lock(mutex);
-        ++epoch;
-        idle.reset();
-    }
-};
+using ScratchSlot = RecycleSlot<Scratch>;
 
 struct State {
     std::shared_ptr<ScratchSlot> scratch = std::make_shared<ScratchSlot>();
@@ -1090,9 +1130,7 @@ struct ExecutionLease::Impl {
         if (scratch) {
             scratch->residency = residency;
             scratch->argumentTable = argumentTable;
-            std::lock_guard lock(scratchSlot->mutex);
-            if (recycleScratch && scratchEpoch == scratchSlot->epoch && !scratchSlot->idle)
-                scratchSlot->idle = std::move(scratch);
+            if (recycleScratch) scratchSlot->offer(scratchEpoch, scratch);
         }
     }
 
@@ -1226,15 +1264,16 @@ bool PreparedFrame::encode(
                 execution->recycleScratch =
                     impl_->generationEpoch == impl_->state->generationEpoch &&
                     impl_->state->generationEnabled;
-                {
-                    std::lock_guard lock(execution->scratchSlot->mutex);
-                    execution->scratchEpoch = execution->scratchSlot->epoch;
-                    auto& idle = execution->scratchSlot->idle;
-                    if (execution->recycleScratch && idle &&
-                        idle->configuration == impl_->configuration &&
-                        idle->inferUi == inferUi)
-                        execution->scratch = std::move(idle);
-                    if (execution->recycleScratch) idle.reset();
+                if (execution->recycleScratch) {
+                    // Take empties the slot whether or not the idle bundle matches;
+                    // a mismatched bundle is released here, outside the slot lock.
+                    auto taken = execution->scratchSlot->take();
+                    execution->scratchEpoch = taken.epoch;
+                    if (taken.item && taken.item->configuration == impl_->configuration &&
+                        taken.item->inferUi == inferUi)
+                        execution->scratch = std::move(taken.item);
+                } else {
+                    execution->scratchEpoch = execution->scratchSlot->epoch();
                 }
                 if (!execution->scratch) {
                     execution->scratch = std::make_unique<Scratch>();

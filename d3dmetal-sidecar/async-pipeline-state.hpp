@@ -1,13 +1,14 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <utility>
+
+#include "state/sidecar-state.h"
 
 namespace yaagl::pso::async_pipeline {
 
@@ -26,141 +27,55 @@ struct Result {
     void* pipeline = nullptr; // Borrowed from the native cache, never retained here.
 };
 
-// One owner per native graphics PSO. No compilation runs under the state mutex.
+// One owner per native graphics PSO, implemented by the Rust state crate
+// (state/src/async_pipeline.rs). No compilation runs under its state mutex.
 // Native destruction stops admission and drains this owner before freeing the PSO.
+// Queued jobs may outlive this owner; they only reach Compile after winning
+// their variant's claim while the owner is open.
 class State final {
 public:
     using Compile = std::function<void*(Key)>;
     using Enqueue = std::function<void(std::function<void()>)>;
 
     State(Compile compile, Enqueue enqueue)
-        : compile_(std::move(compile)), enqueue_(std::move(enqueue)) {}
+        : compile_(std::move(compile)), enqueue_(std::move(enqueue)),
+          state_(yaagl_async_state_create({this, &State::compileVariant, &State::enqueueJob})) {}
+    ~State() { yaagl_async_state_destroy(state_); }
     State(const State&) = delete;
     State& operator=(const State&) = delete;
 
     std::uint64_t readyRevision(Key key, void** pipeline = nullptr) {
-        // Keep one exact completed key on the owner. Other keys use the existing
-        // tree, never a traversal proportional to the owner's variant count.
-        const auto revision = publishedRevision_.load(std::memory_order_acquire);
-        if (!revision) return 0;
-        const auto* ready = ready_.load(std::memory_order_acquire);
-        if (ready && ready->key == key) {
-            if (publishedRevision_.load(std::memory_order_acquire) != revision) return 0;
-            if (pipeline) *pipeline = ready->pipeline;
-            return revision;
-        }
-        std::lock_guard lock(mutex_);
-        if (stopped_ || active_.load(std::memory_order_relaxed)) return 0;
-        const auto entry = results_.find(key);
-        if (entry == results_.end() || entry->second.result.status != Status::Ready) return 0;
-        ready_.store(&entry->second.ready, std::memory_order_release);
-        if (pipeline) *pipeline = entry->second.result.pipeline;
-        return revision_.load(std::memory_order_relaxed);
+        return yaagl_async_state_ready_revision(state_, native(key), pipeline);
     }
 
     bool matchesRevision(std::uint64_t revision) const noexcept {
-        return revision && revision_.load(std::memory_order_acquire) == revision;
+        return yaagl_async_state_matches_revision(state_, revision);
     }
 
     Result request(Key key, bool asynchronous) {
-        std::unique_lock lock(mutex_);
-        if (stopped_) return {Status::Failed, nullptr};
-        auto [entry, inserted] = results_.try_emplace(key);
-        if (inserted) {
-            // Invalidate cached readiness before any new owner work can run,
-            // including a variant that can publish owner-wide native failure.
-            publishedRevision_.store(0, std::memory_order_release);
-            revision_.fetch_add(1, std::memory_order_release);
-            active_.fetch_add(1, std::memory_order_relaxed);
-            completed_.notify_all();
-        }
-        if (entry->second.result.status != Status::Pending) return entry->second.result;
-        if (asynchronous) {
-            if (!inserted) return entry->second.result;
-            auto claimed = entry->second.claimed;
-            lock.unlock();
-            enqueue_([this, key, claimed] {
-                // A synchronous consumer may have completed this job and freed
-                // the owner before GCD delivers us. Only the independent token
-                // may be touched until this callback wins the claim.
-                if (!claimed->exchange(true, std::memory_order_relaxed)) complete(key);
-            });
-            // A very fast compiler may already have completed. The next draw
-            // observes it; this draw is allowed to be skipped without waiting.
-            return {Status::Pending, nullptr};
-        }
-        if (!entry->second.claimed->exchange(true, std::memory_order_relaxed)) {
-            lock.unlock();
-            complete(key);
-            lock.lock();
-        }
-        completed_.wait(lock, [&] { return entry->second.result.status != Status::Pending; });
-        return entry->second.result;
+        const auto outcome = yaagl_async_state_request(state_, native(key), asynchronous);
+        return {static_cast<Status>(outcome.status), outcome.pipeline};
     }
 
-    void stop() {
-        std::lock_guard lock(mutex_);
-        stopped_ = true;
-        publishedRevision_.store(0, std::memory_order_release);
-        revision_.fetch_add(1, std::memory_order_release);
-    }
-
-    void wait() {
-        std::unique_lock lock(mutex_);
-        while (active_.load(std::memory_order_relaxed)) {
-            auto pending = results_.begin();
-            for (; pending != results_.end(); ++pending) {
-                if (pending->second.result.status == Status::Pending &&
-                    !pending->second.claimed->exchange(true, std::memory_order_relaxed)) break;
-            }
-            if (pending == results_.end()) {
-                completed_.wait(lock);
-                continue;
-            }
-            // Drain every owner variant, but claim only the one being executed.
-            // Workers remain free to compile the other queued variants.
-            const Key key = pending->first;
-            lock.unlock();
-            complete(key);
-            lock.lock();
-        }
-    }
+    void stop() { yaagl_async_state_stop(state_); }
+    void wait() { yaagl_async_state_wait(state_); }
 
 private:
-    void complete(Key key) {
-        void* pipeline = compile_(key);
-        std::lock_guard lock(mutex_);
-        auto& entry = results_.at(key);
-        entry.result = {pipeline ? Status::Ready : Status::Failed, pipeline};
-        if (pipeline) {
-            entry.ready = {key, pipeline};
-            ready_.store(&entry.ready, std::memory_order_release);
-        }
-        if (active_.fetch_sub(1, std::memory_order_relaxed) == 1 && !stopped_)
-            publishedRevision_.store(revision_.load(std::memory_order_relaxed), std::memory_order_release);
-        completed_.notify_all();
-        // No owner access after releasing this lock: a drain may free it.
+    static yaagl_async_key native(Key key) noexcept { return {key.flags, key.formats}; }
+
+    static void* compileVariant(void* context, yaagl_async_key key) noexcept {
+        return static_cast<State*>(context)->compile_({key.flags, key.formats});
     }
 
-    struct Ready {
-        Key key{};
-        void* pipeline = nullptr;
-    };
-    struct Entry {
-        Result result;
-        std::shared_ptr<std::atomic<bool>> claimed = std::make_shared<std::atomic<bool>>(false);
-        Ready ready;
-    };
+    static void enqueueJob(void* context, yaagl_async_job* job) noexcept {
+        // Schedulers may copy the callback; every copy shares one job release.
+        std::shared_ptr<yaagl_async_job> owned(job, &yaagl_async_job_release);
+        static_cast<State*>(context)->enqueue_([owned] { yaagl_async_job_run(owned.get()); });
+    }
+
     Compile compile_;
     Enqueue enqueue_;
-    std::mutex mutex_;
-    std::condition_variable completed_;
-    std::map<Key, Entry> results_;
-    std::atomic<std::size_t> active_{0};
-    std::atomic<std::uint64_t> revision_{1};
-    std::atomic<std::uint64_t> publishedRevision_{0};
-    std::atomic<const Ready*> ready_{nullptr};
-    bool stopped_ = false;
+    yaagl_async_state* state_;
 };
 
 struct PresentFrame {
