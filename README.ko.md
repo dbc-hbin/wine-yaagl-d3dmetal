@@ -4,6 +4,8 @@
 
 Apple Silicon과 Rosetta 2를 위한 GPTK 4.0 beta 3 전용 Yaagl 런타임 소스입니다. Wine host, msync, 입력, 미디어, 오디오, 창 및 리소스 관리 패치를 유지합니다. 네이티브 sidecar는 디스플레이 라우팅, 비디오 메모리 정책과 FSR-to-MetalFX 번역을 담당합니다. 셰이더, 라이브러리, PSO와 RT 함수 재사용은 GPTK 자체 네이티브 캐시가 계속 담당합니다.
 
+보통·보통 이상 우선순위 스레드는 latency QoS tier 0을 사용해 `Sleep(1)`이 1.48 ms에서 최고 우선순위와 같은 1.25 ms가 되었습니다.
+
 DLSS는 Apple 원본 `nvngx-on-metalfx.dll`과 Unix 모듈을 사용합니다. 실험용 DLSS 번역기, Streamline 가로채기, NPC 이름표 합성은 포함하지 않으며 이름표 수정 완료를 주장하지 않습니다.
 
 ## 현재 소스와 패치 정책

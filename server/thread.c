@@ -273,7 +273,9 @@ static void apply_thread_priority( struct thread *thread )
     case THREAD_PRIORITY_NORMAL: /* THREAD_QOS_LEGACY */
     case THREAD_PRIORITY_ABOVE_NORMAL: /* THREAD_QOS_USER_INITIATED */
         throughput_qos = THROUGHPUT_QOS_TIER_1;
-        latency_qos = LATENCY_QOS_TIER_1;
+        /* Tier 1 timer coalescing measured Sleep(1) at 1.48 ms; tier 0 at 1.25 ms.
+         * Game pacing loops sleep at normal priority, so keep their timers precise. */
+        latency_qos = LATENCY_QOS_TIER_0;
         break;
     case THREAD_PRIORITY_HIGHEST: /* THREAD_QOS_USER_INTERACTIVE */
         throughput_qos = THROUGHPUT_QOS_TIER_0;
