@@ -227,10 +227,12 @@ enum wait_state
     MSYNC_WAIT_ARMED,
     MSYNC_WAIT_WOKEN,
     MSYNC_WAIT_CANCELING,
-    MSYNC_WAIT_FAILED
+    MSYNC_WAIT_FAILED,
+    MSYNC_WAIT_RETIRED
 };
 
 #define WAIT_STATE_MASK 7u
+#define WAIT_GENERATION_STEP 8u
 #define REGISTRATION_SPIN_COUNT 128
 
 static inline unsigned int wait_token( unsigned int generation, enum wait_state state )
@@ -278,7 +280,7 @@ static inline mach_msg_return_t server_register_wait( unsigned int msgh_id, unsi
         message.shm_idx[i + 1] = objs[i] | (is_mutex << 28);
     }
 
-    if (alert_obj) message.shm_idx[++count] = alert_obj;
+    if (alert_obj) message.shm_idx[++count] = alert_obj | MSYNC_WAIT_ALERT_FLAG;
 
     message.header.msgh_size = sizeof(mach_msg_header_t) +
                                (count + 1) * sizeof(unsigned int);
@@ -384,10 +386,10 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
     int total_count = count + (alert_obj ? 1 : 0);
 
     state = __atomic_load_n( addr, __ATOMIC_ACQUIRE );
-    generation = state & ~WAIT_STATE_MASK;
+    expected = wait_token( state & ~WAIT_STATE_MASK, MSYNC_WAIT_IDLE );
+    generation = (state & ~WAIT_STATE_MASK) + WAIT_GENERATION_STEP;
     idle_token = wait_token( generation, MSYNC_WAIT_IDLE );
     registering_token = wait_token( generation, MSYNC_WAIT_REGISTERING );
-    expected = idle_token;
     if (!__atomic_compare_exchange_n( addr, &expected, registering_token, 0,
                                       __ATOMIC_RELEASE, __ATOMIC_ACQUIRE ))
     {
@@ -416,6 +418,15 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
     for (;;)
     {
         state = __atomic_load_n( addr, __ATOMIC_ACQUIRE );
+        if (state == wait_token( generation, MSYNC_WAIT_RETIRED ))
+        {
+            /* The server has already detached and released every object. APC
+             * interruption still takes the ordered acknowledgement path. */
+            if (alert_obj_shm && __atomic_load_n( (int *)alert_obj_shm, __ATOMIC_ACQUIRE ))
+                break;
+            __atomic_store_n( addr, idle_token, __ATOMIC_RELEASE );
+            return STATUS_SUCCESS;
+        }
         if (state == wait_token( generation, MSYNC_WAIT_WOKEN )) break;
         if (state == wait_token( generation, MSYNC_WAIT_FAILED ))
         {

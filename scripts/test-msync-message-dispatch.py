@@ -473,7 +473,10 @@ static void run_unregister_case( unsigned int tid )
 
     queue_signal( 20 );
     run_pump();
-    assert((unsigned int)shm_tid_map[tid] == wait_token_with_state( token, MSYNC_WAIT_WOKEN ));
+    assert((unsigned int)shm_tid_map[tid] == wait_token_with_state( token, MSYNC_WAIT_RETIRED ));
+    assert(find_registration( tid ) == NULL);
+    assert(fake_shm[20].refcount == 1 && fake_shm[21].refcount == 1);
+    assert(fake_shm[20].multiple_waiters == 0 && fake_shm[21].multiple_waiters == 0);
 
     queue_unregister( tid, 2, token ); /* same msgh_id as the registration */
     run_pump();
@@ -514,18 +517,69 @@ static void case_signal_header_only(void)
 
     queue_signal( 253 );
     run_pump();
-    assert(fake_shm[253].refcount == 2); /* signaled, never released */
+    assert(fake_shm[253].refcount == 1); /* successful wait reference retired */
     assert(!get_wait_list( 253, 0 ) || !get_wait_list( 253, 0 )->head);
-    assert((unsigned int)shm_tid_map[43] == wait_token_with_state( token_fd, MSYNC_WAIT_WOKEN ));
+    assert((unsigned int)shm_tid_map[43] == wait_token_with_state( token_fd, MSYNC_WAIT_RETIRED ));
     assert(last_wake_is( 43 ));
 
     queue_signal( 7 );
     run_pump();
-    assert(fake_shm[7].refcount == 2);
+    assert(fake_shm[7].refcount == 1);
     assert(!get_wait_list( 7, 0 ) || !get_wait_list( 7, 0 )->head);
-    assert((unsigned int)shm_tid_map[42] == wait_token_with_state( token_plain, MSYNC_WAIT_WOKEN ));
+    assert((unsigned int)shm_tid_map[42] == wait_token_with_state( token_plain, MSYNC_WAIT_RETIRED ));
     assert(last_wake_is( 42 ));
     puts("ok signal_header_only");
+}
+
+static void case_retired_generation_and_alert(void)
+{
+    unsigned int idxs[2] = { 30, 31 | MSYNC_WAIT_ALERT_FLAG };
+    unsigned int tid = 91, token = make_token( 0x50 ), next = make_token( 0x51 );
+
+    setup_tid_map();
+    prime_slot( 30, 1 );
+    prime_slot( 31, 1 );
+    shm_tid_map[tid] = token;
+    queue_register( tid, 2, token, idxs );
+    run_pump();
+    queue_signal( 30 );
+    run_pump();
+    assert(!find_registration( tid ));
+    assert(fake_shm[30].refcount == 1 && fake_shm[31].refcount == 1);
+    assert(!fake_shm[30].multiple_waiters && !fake_shm[31].multiple_waiters);
+    assert((unsigned int)shm_tid_map[tid] == wait_token_with_state( token, MSYNC_WAIT_RETIRED ));
+
+    /* A next-generation registration needs no old unregister; a late old
+     * unregister or register cannot touch it. */
+    shm_tid_map[tid] = next;
+    queue_register( tid, 2, next, idxs );
+    queue_unregister( tid, 2, token );
+    queue_register( tid, 2, token, idxs );
+    run_pump();
+    expect_registered( tid, 2, next, 30 );
+
+    queue_signal( 31 );
+    run_pump();
+    assert((unsigned int)shm_tid_map[tid] == wait_token_with_state( next, MSYNC_WAIT_WOKEN ));
+    assert(find_registration( tid ));
+    assert(fake_shm[30].refcount == 2 && fake_shm[31].refcount == 2);
+    queue_unregister( tid, 2, next );
+    run_pump();
+    assert(!find_registration( tid ));
+    assert(fake_shm[30].refcount == 1 && fake_shm[31].refcount == 1);
+
+    next += WAIT_GENERATION_STEP;
+    shm_tid_map[tid] = next;
+    queue_register( tid, 2, next, idxs );
+    run_pump();
+    shm_tid_map[tid] = wait_token_with_state( next, MSYNC_WAIT_CANCELING );
+    queue_signal( 30 ); /* cancellation wins the server's completion CAS */
+    queue_unregister( tid, 2, next );
+    run_pump();
+    assert(!find_registration( tid ));
+    assert(fake_shm[30].refcount == 1 && fake_shm[31].refcount == 1);
+    assert((unsigned int)shm_tid_map[tid] == wait_token_with_state( next, MSYNC_WAIT_IDLE ));
+    puts("ok retired_generation_and_alert");
 }
 
 static void case_client_close_header_only(void)
@@ -643,6 +697,7 @@ int main(int argc, char **argv)
     else if (!strcmp( argv[1], "register_count65" )) case_register_count65();
     else if (!strcmp( argv[1], "unregister_same_id" )) case_unregister_same_id();
     else if (!strcmp( argv[1], "signal_header_only" )) case_signal_header_only();
+    else if (!strcmp( argv[1], "retired_generation_and_alert" )) case_retired_generation_and_alert();
     else if (!strcmp( argv[1], "client_close_header_only" )) case_client_close_header_only();
     else if (!strcmp( argv[1], "server_retire_close" )) case_server_retire_close();
     else if (!strcmp( argv[1], "close_size_qualified" )) case_close_size_qualified();
@@ -693,6 +748,9 @@ class MSyncMessageDispatchTests(unittest.TestCase):
 
     def test_signal_header_only_stays_signal(self):
         self.run_case("signal_header_only")
+
+    def test_success_retires_before_reuse_and_alert_keeps_ack(self):
+        self.run_case("retired_generation_and_alert")
 
     def test_client_header_only_close_releases_named_index_once(self):
         self.run_case("client_close_header_only")

@@ -152,7 +152,8 @@ enum wait_state
     MSYNC_WAIT_ARMED,
     MSYNC_WAIT_WOKEN,
     MSYNC_WAIT_CANCELING,
-    MSYNC_WAIT_FAILED
+    MSYNC_WAIT_FAILED,
+    MSYNC_WAIT_RETIRED
 };
 
 #define WAIT_STATE_MASK 7u
@@ -178,6 +179,7 @@ struct wait_node
     struct wait_node **prev;
     struct wait_registration *registration;
     unsigned int shm_idx;
+    unsigned int is_alert;
 };
 
 struct wait_registration
@@ -472,9 +474,18 @@ static void retire_registration( struct wait_registration *registration );
 static void complete_registration( struct wait_registration *registration,
                                    enum wait_state from, enum wait_state to )
 {
+    unsigned int tid = registration->tid, token = registration->token;
+
     detach_registration( registration );
-    publish_wait_state( registration->tid, wait_token_with_state( registration->token, from ),
-                        wait_token_with_state( registration->token, to ) );
+    if (to == MSYNC_WAIT_RETIRED)
+    {
+        /* No server access to this registration or its object references may
+         * follow publication: the client can immediately start its next wait. */
+        retire_registration( registration );
+        remove_registration( registration );
+        free_registration( registration );
+    }
+    publish_wait_state( tid, wait_token_with_state( token, from ), wait_token_with_state( token, to ) );
 }
 
 static void acknowledge_unregister( unsigned int tid, unsigned int token )
@@ -484,7 +495,7 @@ static void acknowledge_unregister( unsigned int tid, unsigned int token )
 
     if ((state & ~WAIT_STATE_MASK) != (token & ~WAIT_STATE_MASK)) return;
     if (wait_token_state( state ) != MSYNC_WAIT_WOKEN && wait_token_state( state ) != MSYNC_WAIT_CANCELING &&
-        wait_token_state( state ) != MSYNC_WAIT_FAILED)
+        wait_token_state( state ) != MSYNC_WAIT_FAILED && wait_token_state( state ) != MSYNC_WAIT_RETIRED)
     {
         fprintf( stderr, "msync: error: unregister for tid %u in state %#x\n", tid, state );
         return;
@@ -510,8 +521,9 @@ static inline void signal_all_internal( unsigned int shm_idx )
     while (list && list->head)
     {
         struct wait_registration *registration = list->head->registration;
+        enum wait_state to = list->head->is_alert ? MSYNC_WAIT_WOKEN : MSYNC_WAIT_RETIRED;
 
-        complete_registration( registration, MSYNC_WAIT_ARMED, MSYNC_WAIT_WOKEN );
+        complete_registration( registration, MSYNC_WAIT_ARMED, to );
     }
 }
 
@@ -694,13 +706,16 @@ static void register_wait( mach_register_message_t *message, unsigned int tid, u
     registration->token = message->shm_idx[0];
     registration->node_count = 0;
     for (i = 0; i < count; i++)
+    {
         registration->nodes[i].shm_idx = message->shm_idx[i + 1] & MSYNC_SHM_INDEX_MASK;
+        registration->nodes[i].is_alert = !!(message->shm_idx[i + 1] & MSYNC_WAIT_ALERT_FLAG);
+    }
     insert_registration( registration );
 
     for (i = 0; i < count; i++)
     {
         struct msync_shm *obj;
-        unsigned int shm_idx = message->shm_idx[i + 1];
+        unsigned int shm_idx = message->shm_idx[i + 1] & ~MSYNC_WAIT_ALERT_FLAG;
         unsigned int is_mutex = check_bit( 28, &shm_idx );
         int val;
 
@@ -708,7 +723,8 @@ static void register_wait( mach_register_message_t *message, unsigned int tid, u
         val = __atomic_load_n( &obj->low, __ATOMIC_ACQUIRE );
         if ((is_mutex && (val == 0 || val == ~0 || val == tid)) || (!is_mutex && val != 0))
         {
-            complete_registration( registration, MSYNC_WAIT_REGISTERING, MSYNC_WAIT_WOKEN );
+            complete_registration( registration, MSYNC_WAIT_REGISTERING,
+                                   registration->nodes[i].is_alert ? MSYNC_WAIT_WOKEN : MSYNC_WAIT_RETIRED );
             return;
         }
 
