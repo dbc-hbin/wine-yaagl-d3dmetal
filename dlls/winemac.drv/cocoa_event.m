@@ -351,6 +351,7 @@ static const OSType WineHotKeySignature = 'Wine';
     @autoreleasepool
     {
         NSIndexSet* indexes;
+        NSArray* removed;
 
         [eventsLock lock];
 
@@ -359,10 +360,14 @@ static const OSType WineHotKeySignature = 'Wine';
             return block(event->event);
         }];
 
+        /* Releasing an event can drop the last client-surface reference, whose
+         * view disposal runs OnMainThread and re-enters this queue's lock. */
+        removed = [[events objectsAtIndexes:indexes] retain];
         [events removeObjectsAtIndexes:indexes];
         cleanupIndex = 0;
 
         [eventsLock unlock];
+        [removed release];
     }
     }
 

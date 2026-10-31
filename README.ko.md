@@ -4,7 +4,7 @@
 
 Apple Silicon과 Rosetta 2를 위한 GPTK 4.0 beta 3 전용 Yaagl 런타임 소스입니다. Wine host, msync, 입력, 미디어, 오디오, 창 및 리소스 관리 패치를 유지합니다. 네이티브 sidecar는 디스플레이 라우팅, 비디오 메모리 정책과 FSR-to-MetalFX 번역을 담당합니다. 셰이더, 라이브러리, PSO와 RT 함수 재사용은 GPTK 자체 네이티브 캐시가 계속 담당합니다.
 
-msync에서 alertable `NtDelayExecution`은 스레드의 공유 alert 객체를 프로세스 안에서 기다리고, 대기 중인 APC를 전달할 때만 서버에 들어갑니다. `SleepEx(0, TRUE)`가 8.6 µs에서 0.26 µs로 줄었습니다. 보통·보통 이상 우선순위 스레드는 latency QoS tier 0을 사용해 `Sleep(1)`이 1.48 ms에서 최고 우선순위와 같은 1.25 ms가 되었습니다. Mac 드라이버는 D3DMetal surface의 frame·부모·창이 바뀌지 않으면 메인 스레드 view 갱신을 건너뛰고, 같은 surface의 present 이벤트가 아직 처리되지 않았으면 다시 넣지 않습니다. 300프레임 프로브에서 처리한 present 이벤트가 307개에서 약 160개로 줄었고 출력은 같았습니다.
+msync에서 alertable `NtDelayExecution`은 스레드의 공유 alert 객체를 프로세스 안에서 기다리고, 대기 중인 APC를 전달할 때만 서버에 들어갑니다. `SleepEx(0, TRUE)`가 8.6 µs에서 0.26 µs로 줄었습니다. 보통·보통 이상 우선순위 스레드는 latency QoS tier 0을 사용해 `Sleep(1)`이 1.48 ms에서 최고 우선순위와 같은 1.25 ms가 되었습니다. Mac 드라이버는 D3DMetal surface의 frame·부모·창이 바뀌지 않으면 메인 스레드 view 갱신을 건너뛰고, 같은 surface의 present 이벤트가 아직 처리되지 않았으면 다시 넣지 않습니다. 300프레임 프로브에서 처리한 present 이벤트가 307개에서 약 160개로 줄었고 출력은 같았습니다. 창을 파괴하며 대기 이벤트를 버릴 때는 이벤트 큐 잠금을 푼 뒤 해제합니다. 마지막 이벤트가 client surface를 소유할 수 있고, 그 view 해제가 같은 큐 잠금을 다시 잡기 때문입니다.
 
 DLSS는 Apple 원본 `nvngx-on-metalfx.dll`과 Unix 모듈을 사용합니다. 실험용 DLSS 번역기, Streamline 가로채기, NPC 이름표 합성은 포함하지 않으며 이름표 수정 완료를 주장하지 않습니다.
 
