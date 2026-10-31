@@ -270,6 +270,18 @@ static const OSType WineHotKeySignature = 'Wine';
             else
                 [events addObject:event];
         }
+        else if (event->event->type == CLIENT_SURFACE_PRESENTED &&
+                 (lastEvent = [events lastObject]) &&
+                 lastEvent->event->type == CLIENT_SURFACE_PRESENTED &&
+                 lastEvent->event->window == event->event->window &&
+                 lastEvent->event->client_surface_presented.client_surface ==
+                     event->event->client_surface_presented.client_surface)
+        {
+            /* One unhandled present already updates this surface; the duplicate
+             * would only repeat the same window-thread work and wakeup. */
+            [eventsLock unlock];
+            return;
+        }
         else
             [events addObject:event];
 

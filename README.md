@@ -4,7 +4,7 @@
 
 Yaagl runtime source for Apple Silicon and Rosetta 2, targeting GPTK 4.0 beta 3 exclusively. Wine host, msync, input, media, audio, window and resource fixes are retained. The native sidecar supplies display routing, video-memory policy and FSR-to-MetalFX translation. GPTK's native caches remain responsible for shader, library, PSO and RT function reuse.
 
-With msync, an alertable `NtDelayExecution` waits on the thread's shared alert object in-process and enters the server only to deliver a pending APC; `SleepEx(0, TRUE)` measured 8.6 µs before and 0.26 µs after. Normal and above-normal threads use latency QoS tier 0, which lowered `Sleep(1)` from 1.48 ms to 1.25 ms, the same as highest priority.
+With msync, an alertable `NtDelayExecution` waits on the thread's shared alert object in-process and enters the server only to deliver a pending APC; `SleepEx(0, TRUE)` measured 8.6 µs before and 0.26 µs after. Normal and above-normal threads use latency QoS tier 0, which lowered `Sleep(1)` from 1.48 ms to 1.25 ms, the same as highest priority. The Mac driver skips main-thread view updates when a D3DMetal surface's frame, parent and window are unchanged, and does not queue a second present event while one for the same surface is still pending; a 300-frame probe handled about 160 instead of 307 present events with identical output.
 
 DLSS uses Apple's stock `nvngx-on-metalfx.dll` and Unix module. This tree does not include the experimental DLSS translator, Streamline interception or NPC-nameplate composition. No nameplate fix is claimed.
 

@@ -255,6 +255,11 @@ struct macdrv_client_surface
     struct client_surface   client;
     WineContentView        *cocoa_view;
     WineMetalSwapChain_id   metal_swapchain;
+    /* Last state sent to the main thread by the update callback. */
+    bool                    updated;
+    RECT                    updated_rect;
+    WineContentView        *updated_parent;
+    WineWindow             *updated_window;
 };
 
 extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);

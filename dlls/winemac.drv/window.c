@@ -1100,12 +1100,24 @@ static void macdrv_client_surface_update(struct client_surface *client)
     struct macdrv_client_surface *surface = impl_from_client_surface(client);
     HWND hwnd = client->hwnd, toplevel = client->toplevel;
     struct macdrv_win_data *data;
+    WineContentView *parent;
 
     TRACE("%s\n", debugstr_client_surface(client));
 
     if (!(data = get_win_data(toplevel))) return;
-    macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(client->monitor_rect));
-    macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
+    parent = toplevel == hwnd ? NULL : data->client_view;
+    /* Every D3DMetal Present reaches here; only changed geometry needs the main thread.
+     * win32u calls this under surfaces_lock, which serializes the cached state. */
+    if (!surface->updated || !EqualRect(&surface->updated_rect, &client->monitor_rect) ||
+        surface->updated_parent != parent || surface->updated_window != data->cocoa_window)
+    {
+        macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(client->monitor_rect));
+        macdrv_set_view_superview(surface->cocoa_view, parent, data->cocoa_window, NULL, NULL);
+        surface->updated = true;
+        surface->updated_rect = client->monitor_rect;
+        surface->updated_parent = parent;
+        surface->updated_window = data->cocoa_window;
+    }
     release_win_data(data);
 }
 
