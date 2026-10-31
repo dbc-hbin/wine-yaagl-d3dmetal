@@ -1676,13 +1676,20 @@ std::shared_ptr<ExecutionLease::Impl> makeLease(const PreparedFrame::Impl& frame
     }
 }
 
+// Measured on Apple M5 Pro Metal4 (macOS 27.2): R8 mask combine and RG16F
+// motion resampling ran 22.7% and 14.5% faster at 16x16; finish was slower at
+// larger shapes, so every other SR pass keeps 8x8.
+constexpr MTLSize kFsrDefaultThreadgroup{8, 8, 1};
+constexpr MTLSize kFsrWideThreadgroup{16, 16, 1};
+
 void dispatchFsrPassMetal4(ExecutionLease::Impl& lease,
                           id<MTL4ComputeCommandEncoder> encoder,
                           id<MTLComputePipelineState> pipeline, id<MTLBuffer> params,
                           id<MTLTexture> first, id<MTLTexture> second,
                           id<MTLTexture> third, const Rect& rect,
                           id<MTLTexture> fourth = nil,
-                          NSUInteger parameterOffset = 0) API_AVAILABLE(macos(26.0)) {
+                          NSUInteger parameterOffset = 0,
+                          MTLSize threadgroup = kFsrDefaultThreadgroup) API_AVAILABLE(macos(26.0)) {
     id<MTL4ArgumentTable> table =
         reinterpret_cast<id<MTL4ArgumentTable>>(lease.fsrArgumentTable);
     [table setAddress:params.gpuAddress + parameterOffset atIndex:0];
@@ -1693,7 +1700,7 @@ void dispatchFsrPassMetal4(ExecutionLease::Impl& lease,
     [encoder setComputePipelineState:pipeline];
     [encoder setArgumentTable:table];
     [encoder dispatchThreads:MTLSizeMake(rect.width, rect.height, 1)
-         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+         threadsPerThreadgroup:threadgroup];
 }
 
 bool encodeFsrPassMetal4(ExecutionLease::Impl& lease,
@@ -1823,7 +1830,7 @@ bool encodeFsrPreMetal4(const PreparedFrame::Impl& frame, ExecutionLease::Impl& 
         if (frame.resampleDisplayMotion)
             dispatchFsrPassMetal4(lease, encoder, frame.feature->motionResamplePipeline,
                 lease.motionResampleParams, frame.motion, lease.stagedMotion, nil,
-                frame.scalerMotionRect);
+                frame.scalerMotionRect, nil, 0, kFsrWideThreadgroup);
         if (lease.linearColor)
             dispatchFsrPassMetal4(lease, encoder, frame.feature->linearizePipeline,
                 lease.linearizeParams, frame.color, lease.linearColor, nil,
@@ -1835,7 +1842,8 @@ bool encodeFsrPreMetal4(const PreparedFrame::Impl& frame, ExecutionLease::Impl& 
                 frame.composition ? frame.composition : fallback,
                 lease.combinedMask,
                 Rect{0, 0, static_cast<std::uint32_t>(lease.combinedMask.width),
-                     static_cast<std::uint32_t>(lease.combinedMask.height)});
+                     static_cast<std::uint32_t>(lease.combinedMask.height)},
+                nil, 0, kFsrWideThreadgroup);
         }
         // Extend already-converted active edges without repeating transfer math.
         if (lease.linearColor && lease.linearizeParams.length > sizeof(FsrParams)) {
