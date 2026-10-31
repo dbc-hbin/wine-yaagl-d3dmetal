@@ -284,10 +284,8 @@ Object makePipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString* name
 
 struct Kernels {
     Object library;
-    Object decode;
-    Object decodeSceneUi;
-    Object motion;
-    Object depthMotion;
+    Object prepass;
+    Object prepassUi;
     Object encode;
     Object distortion;
 };
@@ -310,17 +308,18 @@ struct Configuration {
     NSUInteger width = 0, height = 0, outputWidth = 0, outputHeight = 0;
     bool distortionEnabled = false;
     bool requiresPreviousColor = true;
-    Object decodePipeline;
-    Object decodeSceneUiPipeline;
-    Object motionPipeline;
-    Object depthMotionPipeline;
+    // Scene (and inferred UI) decode plus depth/motion normalization share the
+    // output grid, so one dispatch runs them for every depth format.
+    Object prepassPipeline;
+    Object prepassUiPipeline;
     Object encodePipeline;
     Object distortionPipeline;
 
-    NSUInteger threadgroupWidth(const yaagl_fsr_fg_prepare_packet& parameters) const {
-        // Only this complete render/output profile has measured Metal4 evidence.
+    // Only this complete render/output profile has measured Metal4 evidence.
+    // Prepass and scatter share it: a per-pass scatter shape measured within noise.
+    MTLSize prepassThreadgroup(const yaagl_fsr_fg_prepare_packet& parameters) const {
         return parameters.render_width == 1920 && parameters.render_height == 1080 &&
-            outputWidth == 2560 && outputHeight == 1440 ? 16 : 8;
+            outputWidth == 2560 && outputHeight == 1440 ? MTLSizeMake(16, 8, 1) : MTLSizeMake(8, 8, 1);
     }
 
     Object makeInterpolator() const {
@@ -611,31 +610,20 @@ std::shared_ptr<Configuration> configure(
             if (!kernels.library) return {};
         }
         auto library = (id<MTLLibrary>)kernels.library.get();
-        if (!kernels.decode)
-            kernels.decode = makePipeline(device, library, @"yaagl_fg_decode_crop");
-        if (ui != MTLPixelFormatInvalid && !kernels.decodeSceneUi)
-            kernels.decodeSceneUi = makePipeline(device, library, @"yaagl_fg_decode_scene_ui");
-        if (depthFormat == MTLPixelFormatR32Float) {
-            if (!kernels.depthMotion)
-                kernels.depthMotion = makePipeline(device, library, @"yaagl_fg_normalize_depth_motion_r32");
-            result->depthMotionPipeline = kernels.depthMotion;
-        } else {
-            if (!kernels.motion)
-                kernels.motion = makePipeline(device, library, @"yaagl_fg_normalize_motion");
-            result->motionPipeline = kernels.motion;
-        }
+        if (!kernels.prepass)
+            kernels.prepass = makePipeline(device, library, @"yaagl_fg_prepass");
+        if (ui != MTLPixelFormatInvalid && !kernels.prepassUi)
+            kernels.prepassUi = makePipeline(device, library, @"yaagl_fg_prepass_ui");
         if (!kernels.encode)
             kernels.encode = makePipeline(device, library, @"yaagl_fg_encode_scatter");
         if (distortionEnabled && !kernels.distortion)
             kernels.distortion = makePipeline(device, library, @"yaagl_fg_decode_distortion");
-        result->decodePipeline = kernels.decode;
-        result->decodeSceneUiPipeline = kernels.decodeSceneUi;
+        result->prepassPipeline = kernels.prepass;
+        if (ui != MTLPixelFormatInvalid) result->prepassUiPipeline = kernels.prepassUi;
         result->encodePipeline = kernels.encode;
         if (distortionEnabled) result->distortionPipeline = kernels.distortion;
-        if (!result->decodePipeline ||
-            (depthFormat == MTLPixelFormatR32Float ? !result->depthMotionPipeline
-                : !result->motionPipeline) ||
-            (ui != MTLPixelFormatInvalid && !result->decodeSceneUiPipeline) ||
+        if (!result->prepassPipeline ||
+            (ui != MTLPixelFormatInvalid && !result->prepassUiPipeline) ||
             !result->encodePipeline || (distortionEnabled && !result->distortionPipeline))
             return {};
         constexpr std::size_t configurationCacheLimit = 8;
@@ -960,25 +948,23 @@ struct PassTextures {
     id<MTLTexture> present = nil;
 };
 
+// Every FG execution table binds this many texture slots: the fused UI prepass
+// is the widest kernel (scene, color, motion, normalized motion, depth,
+// normalized depth, present, UI).
+constexpr NSUInteger kFgTextureSlots = 8;
+
 API_AVAILABLE(macos(26.0))
-bool computePass(id<MTL4CommandBuffer> buffer, id<MTLFence> fence, id<MTL4ArgumentTable> table,
-                 NSUInteger threadgroupWidth,
-                 id<MTLComputePipelineState> pipeline, const PassTextures& textures,
-                 id<MTLBuffer> parameterBuffer,
-                 NSUInteger parameterOffset, const FgParams& params,
-                 std::vector<Object>& retained, id<MTL4ComputeCommandEncoder> sharedEncoder = nil,
-                 bool depthDependency = false) {
-    if (!pipeline || !textures.source || !textures.destination || !parameterBuffer) return false;
+bool encodeComputePass(id<MTL4CommandBuffer> buffer, id<MTLFence> fence, id<MTL4ArgumentTable> table,
+                       MTLSize threadgroup, id<MTLComputePipelineState> pipeline,
+                       const std::array<id<MTLTexture>, kFgTextureSlots>& bindings,
+                       id<MTLBuffer> parameterBuffer, NSUInteger parameterOffset,
+                       const FgParams& params, std::vector<Object>& retained,
+                       id<MTL4ComputeCommandEncoder> sharedEncoder, bool depthDependency) {
+    if (!pipeline || !bindings[0] || !bindings[1] || !parameterBuffer) return false;
     if (@available(macOS 26.0, *)) {
         if (!table) return false;
         [table setAddress:parameterBuffer.gpuAddress + parameterOffset atIndex:0];
-        const id<MTLTexture> bindings[]{
-            textures.source, textures.destination, textures.auxiliary0,
-            textures.auxiliary0 ? textures.auxiliary1 : nil,
-            textures.auxiliary0 ? (textures.ui ? textures.ui : textures.source) : nil,
-            textures.auxiliary0 ? (textures.scene ? textures.scene : textures.source) : nil,
-            textures.auxiliary0 ? (textures.present ? textures.present : textures.source) : nil};
-        for (NSUInteger i = 0; i < std::size(bindings); ++i)
+        for (NSUInteger i = 0; i < bindings.size(); ++i)
             [table setTexture:(bindings[i] ? bindings[i].gpuResourceID : MTLResourceID{})
                       atIndex:i];
         id<MTL4ComputeCommandEncoder> encoder =
@@ -997,7 +983,7 @@ bool computePass(id<MTL4CommandBuffer> buffer, id<MTLFence> fence, id<MTL4Argume
             [encoder setComputePipelineState:pipeline];
             [encoder setArgumentTable:table];
             [encoder dispatchThreads:MTLSizeMake(params.extent[0], params.extent[1], 1)
-                 threadsPerThreadgroup:MTLSizeMake(threadgroupWidth, 8, 1)];
+                 threadsPerThreadgroup:threadgroup];
         } @finally {
             if (!sharedEncoder) {
                 @try {
@@ -1010,6 +996,26 @@ bool computePass(id<MTL4CommandBuffer> buffer, id<MTLFence> fence, id<MTL4Argume
         return true;
     }
     return false;
+}
+
+API_AVAILABLE(macos(26.0))
+bool computePass(id<MTL4CommandBuffer> buffer, id<MTLFence> fence, id<MTL4ArgumentTable> table,
+                 MTLSize threadgroup,
+                 id<MTLComputePipelineState> pipeline, const PassTextures& textures,
+                 id<MTLBuffer> parameterBuffer,
+                 NSUInteger parameterOffset, const FgParams& params,
+                 std::vector<Object>& retained, id<MTL4ComputeCommandEncoder> sharedEncoder = nil,
+                 bool depthDependency = false) {
+    const std::array<id<MTLTexture>, kFgTextureSlots> bindings{
+        textures.source, textures.destination, textures.auxiliary0,
+        textures.auxiliary0 ? textures.auxiliary1 : nil,
+        textures.auxiliary0 ? (textures.ui ? textures.ui : textures.source) : nil,
+        textures.auxiliary0 ? (textures.scene ? textures.scene : textures.source) : nil,
+        textures.auxiliary0 ? (textures.present ? textures.present : textures.source) : nil,
+        nil};
+    return encodeComputePass(buffer, fence, table, threadgroup, pipeline, bindings,
+                             parameterBuffer, parameterOffset, params, retained,
+                             sharedEncoder, depthDependency);
 }
 
 bool sameConfiguration(const Configuration& a, const Configuration& b) {
@@ -1151,8 +1157,8 @@ bool PreparedFrame::encode(
                 if (!commandBuffer || !impl_ || !impl_->snapshot) return fail("encode_arguments");
                 auto buffer = (id<MTL4CommandBuffer>)commandBuffer;
                 auto& configuration = *impl_->configuration;
-                const NSUInteger threadgroupWidth =
-                    configuration.threadgroupWidth(impl_->snapshot->parameters);
+                const MTLSize prepassThreadgroup =
+                    configuration.prepassThreadgroup(impl_->snapshot->parameters);
                 if (![buffer conformsToProtocol:@protocol(MTL4CommandBuffer)])
                     return fail("encode_command_buffer_type");
                 auto execution = std::make_shared<ExecutionLease::Impl>();
@@ -1470,15 +1476,19 @@ bool PreparedFrame::encode(
                 distortionParams.motionScale[0] = d.distortion_scale;
                 distortionParams.motionScale[1] = d.distortion_bias;
                 // Each execution owns immutable, naturally aligned constant slots.
+                // The fused prepass reads scene, UI, depth and motion as one
+                // consecutive array starting at the scene slot.
                 struct ParameterBlock {
-                    FgParams color, scene, ui, distortion, depth, motion;
+                    FgParams color, distortion, scene, ui, depth, motion;
                 };
                 static_assert(offsetof(ParameterBlock, ui) ==
                               offsetof(ParameterBlock, scene) + sizeof(FgParams));
+                static_assert(offsetof(ParameterBlock, depth) ==
+                              offsetof(ParameterBlock, scene) + 2 * sizeof(FgParams));
                 static_assert(offsetof(ParameterBlock, motion) ==
                               offsetof(ParameterBlock, depth) + sizeof(FgParams));
                 const ParameterBlock parameters{
-                    colorParams, sceneParams, uiParams, distortionParams, depthParams, motionParams};
+                    colorParams, distortionParams, sceneParams, uiParams, depthParams, motionParams};
                 if (!scratch.parameters) {
                     id<MTLBuffer> allocated =
                     [device newBufferWithLength:sizeof(parameters)
@@ -1508,7 +1518,7 @@ bool PreparedFrame::encode(
                     MTL4ArgumentTableDescriptor* descriptor = [MTL4ArgumentTableDescriptor new];
                     @try {
                         descriptor.maxBufferBindCount = 1;
-                        descriptor.maxTextureBindCount = 7;
+                        descriptor.maxTextureBindCount = kFgTextureSlots;
                         descriptor.initializeBindings = YES;
                         NSError* error = nil;
                         argumentTable = [device newArgumentTableWithDescriptor:descriptor error:&error];
@@ -1576,46 +1586,31 @@ bool PreparedFrame::encode(
                                   baselines.data(), baselineCount, execution->objects,
                                   prepass.encoder))
                     return fail("encode_baseline_copy");
-                if (!computePass(buffer, (id<MTLFence>)fence, argumentTable, threadgroupWidth,
-                                 (id<MTLComputePipelineState>)(ui
-                                     ? configuration.decodeSceneUiPipeline.get()
-                                     : configuration.decodePipeline.get()),
-                                 {.source = (id<MTLTexture>)sceneView.get(),
-                                  .destination = (id<MTLTexture>)current.get(),
-                                  .auxiliary0 = ui ? (id<MTLTexture>)uiSourceView.get() : nil,
-                                  .auxiliary1 = (id<MTLTexture>)ui.get()},
-                                 parameterBuffer, offsetof(ParameterBlock, scene), sceneParams,
-                                 execution->objects, prepass.encoder))
-                    return fail("encode_scene_decode");
+                // Scene/UI decode and depth/motion normalization share the
+                // output grid and write independent textures: one dispatch.
+                const std::array<id<MTLTexture>, kFgTextureSlots> prepassBindings{
+                    (id<MTLTexture>)sceneView.get(), (id<MTLTexture>)current.get(),
+                    (id<MTLTexture>)impl_->snapshot->motion->texture.get(),
+                    (id<MTLTexture>)normalizedMotion.get(),
+                    (id<MTLTexture>)impl_->snapshot->depth->texture.get(),
+                    (id<MTLTexture>)normalizedDepth.get(),
+                    ui ? (id<MTLTexture>)uiSourceView.get() : nil,
+                    ui ? (id<MTLTexture>)ui.get() : nil};
+                if (!encodeComputePass(buffer, (id<MTLFence>)fence, argumentTable, prepassThreadgroup,
+                        (id<MTLComputePipelineState>)(ui
+                            ? configuration.prepassUiPipeline.get()
+                            : configuration.prepassPipeline.get()),
+                        prepassBindings, parameterBuffer, offsetof(ParameterBlock, scene),
+                        sceneParams, execution->objects, prepass.encoder, false))
+                    return fail("encode_prepass_dispatch");
                 if (decodeDistortion && !computePass(
-                        buffer, (id<MTLFence>)fence, argumentTable, threadgroupWidth,
+                        buffer, (id<MTLFence>)fence, argumentTable, prepassThreadgroup,
                         (id<MTLComputePipelineState>)configuration.distortionPipeline.get(),
                         {.source = distortionSource,
                          .destination = (id<MTLTexture>)distortion.get()},
                         parameterBuffer, offsetof(ParameterBlock, distortion), distortionParams,
                         execution->objects, prepass.encoder))
                     return fail("encode_distortion_decode");
-                if (configuration.depthMotionPipeline) {
-                    if (!computePass(buffer, (id<MTLFence>)fence, argumentTable, threadgroupWidth,
-                            (id<MTLComputePipelineState>)configuration.depthMotionPipeline.get(),
-                            {.source = (id<MTLTexture>)impl_->snapshot->motion->texture.get(),
-                             .destination = (id<MTLTexture>)normalizedMotion.get(),
-                             .auxiliary0 = (id<MTLTexture>)impl_->snapshot->depth->texture.get(),
-                             .auxiliary1 = (id<MTLTexture>)normalizedDepth.get()},
-                            parameterBuffer, offsetof(ParameterBlock, depth), depthParams,
-                            execution->objects, prepass.encoder))
-                        return fail("encode_depth_motion_normalize");
-                } else {
-                    if (!computePass(buffer, (id<MTLFence>)fence, argumentTable, threadgroupWidth,
-                                     (id<MTLComputePipelineState>)configuration.motionPipeline.get(),
-                                     {.source = (id<MTLTexture>)impl_->snapshot->motion->texture.get(),
-                                      .destination = (id<MTLTexture>)normalizedMotion.get(),
-                                      .auxiliary0 = (id<MTLTexture>)impl_->snapshot->depth->texture.get(),
-                                      .auxiliary1 = (id<MTLTexture>)normalizedDepth.get()},
-                                     parameterBuffer, offsetof(ParameterBlock, depth), motionParams,
-                                     execution->objects, prepass.encoder))
-                        return fail("encode_motion_normalize");
-                }
                 prepass.finish();
 
                 const InterpolatorBindings bindings(effect);
@@ -1734,7 +1729,7 @@ bool PreparedFrame::encode(
                 [(id<MTL4FXFrameInterpolator>)interpolator.get()
                     encodeToCommandBuffer:(id<MTL4CommandBuffer>)buffer];
 
-                if (!computePass(buffer, (id<MTLFence>)fence, argumentTable, threadgroupWidth,
+                if (!computePass(buffer, (id<MTLFence>)fence, argumentTable, prepassThreadgroup,
                                  (id<MTLComputePipelineState>)configuration.encodePipeline.get(),
                                  {.source = (id<MTLTexture>)output.get(),
                                   .destination = (id<MTLTexture>)outputView.get(),

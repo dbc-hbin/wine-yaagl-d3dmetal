@@ -481,6 +481,51 @@ kernel void yaagl_fg_normalize_depth_motion_r32(
     fg_normalize_depth_motion(motion, normalizedMotion, depth, normalizedDepth, params, tid);
 }
 
+// Scene decode and depth/motion normalization share the configuration's output
+// grid. One dispatch runs both unchanged bodies for the same coordinate.
+// params: [0] scene, [1] UI, [2] depth, [3] motion (consecutive FgParams slots).
+static void fg_decode_scene(texture2d<float, access::read> scene,
+                            texture2d<float, access::write> color,
+                            constant YaaglFgParams& params, uint2 tid) {
+    if (any(tid >= params.extent)) return;
+    float4 sceneColor = scene.read(uint2(params.sourceOrigin) + tid);
+    sceneColor.rgb = fg_decode(sceneColor.rgb, params);
+    color.write(sceneColor, tid);
+}
+
+kernel void yaagl_fg_prepass(
+    texture2d<float, access::read> scene [[texture(0)]],
+    texture2d<float, access::write> color [[texture(1)]],
+    texture2d<float, access::read> motion [[texture(2)]],
+    texture2d<half, access::write> normalizedMotion [[texture(3)]],
+    texture2d<float> depth [[texture(4)]],
+    texture2d<float, access::write> normalizedDepth [[texture(5)]],
+    constant YaaglFgParams* params [[buffer(0)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    fg_decode_scene(scene, color, params[0], tid);
+    fg_normalize_depth_motion(motion, normalizedMotion, depth, normalizedDepth, params + 2, tid);
+}
+
+kernel void yaagl_fg_prepass_ui(
+    texture2d<float, access::read> scene [[texture(0)]],
+    texture2d<float, access::write> color [[texture(1)]],
+    texture2d<float, access::read> motion [[texture(2)]],
+    texture2d<half, access::write> normalizedMotion [[texture(3)]],
+    texture2d<float> depth [[texture(4)]],
+    texture2d<float, access::write> normalizedDepth [[texture(5)]],
+    texture2d<float, access::read> present [[texture(6)]],
+    texture2d<float, access::write> ui [[texture(7)]],
+    constant YaaglFgParams* params [[buffer(0)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    fg_decode_scene(scene, color, params[0], tid);
+    if (all(tid < params[1].extent)) {
+        float4 uiColor = present.read(uint2(params[1].sourceOrigin) + tid);
+        uiColor.rgb = fg_decode(uiColor.rgb, params[1]);
+        ui.write(uiColor, tid);
+    }
+    fg_normalize_depth_motion(motion, normalizedMotion, depth, normalizedDepth, params + 2, tid);
+}
+
 kernel void yaagl_fg_encode_scatter(
     texture2d<float, access::read> source [[texture(0)]],
     texture2d<float, access::write> destination [[texture(1)]],

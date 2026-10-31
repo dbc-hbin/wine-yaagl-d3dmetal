@@ -1327,7 +1327,7 @@ int main() {
             FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB, true);
         assert(distortionConfiguration);
         objc_initWeak(&weak[1], distortionConfiguration->factory.get());
-        objc_initWeak(&weak[3], distortionConfiguration->decodePipeline.get());
+        objc_initWeak(&weak[3], distortionConfiguration->prepassPipeline.get());
         state->historyConfiguration = state->configurations.front();
         auto idleScene = acquireTexture(state->scene, true, device,
             MTLPixelFormatRGBA16Float, 128, 128, MTLTextureUsageShaderRead);
@@ -1924,12 +1924,13 @@ struct JitterRunner {
         const Method method = class_getInstanceMethod(object_getClass(library), selector);
         assert(method);
         const IMP original = method_getImplementation(method);
-        for (NSString* unavailable : {@"yaagl_fg_resample_depth", @"yaagl_fg_normalize_motion",
-                                      @"yaagl_fg_normalize_depth_motion_r32"}) {
+        for (NSString* unavailable : {@"yaagl_fg_resample_depth", @"yaagl_fg_prepass"}) {
             State state;
             state.kernels.library = Object(library);
-            const bool fusedUnavailable = [unavailable isEqualToString:@"yaagl_fg_normalize_depth_motion_r32"];
-            const bool referenceUnavailable = [unavailable isEqualToString:@"yaagl_fg_resample_depth"];
+            // Both depth formats share the fused prepass; the reference
+            // resample kernel is test-only and never required by production.
+            const bool fusedUnavailable = [unavailable isEqualToString:@"yaagl_fg_prepass"];
+            const bool referenceUnavailable = !fusedUnavailable;
             __block bool injected = false;
             const IMP replacement = imp_implementationWithBlock(^id<MTLFunction>(id target, NSString* name) {
                 if (target == library && [name isEqualToString:unavailable]) {
@@ -1947,10 +1948,10 @@ struct JitterRunner {
             };
             @try {
                 method_setImplementation(method, replacement);
-                // A missing shader rejects only the depth format that requires it.
+                // A missing prepass rejects every depth format; an unused kernel rejects none.
                 assert(bool(configurationFor(depth32)) == !fusedUnavailable);
-                assert(bool(configurationFor(depth16)) == (fusedUnavailable || referenceUnavailable));
-                assert(injected == !referenceUnavailable);
+                assert(bool(configurationFor(depth16)) == !fusedUnavailable);
+                assert(injected == fusedUnavailable);
             } @finally {
                 method_setImplementation(method, original);
                 imp_removeBlock(replacement);
@@ -2069,7 +2070,8 @@ struct JitterRunner {
                 imp_removeBlock(endReplacement);
             }
             assert(!encoded && injected && target && lease);
-            assert(failFinish ? pipelines > 1 : pipelines == 1);
+            // The fused prepass is one dispatch: a finish failure follows it.
+            assert(pipelines == 1);
             assert(closes == 1 && fenceAttempts == 1);
             assert(fenceStages == (MTLStageBlit | MTLStageDispatch));
             assert(lease->impl_->prepared == prepared->impl_);
@@ -2336,7 +2338,7 @@ struct JitterRunner {
             configuration->outputHeight = profile[3];
             yaagl_fsr_fg_prepare_packet parameters{};
             parameters.render_width = profile[0]; parameters.render_height = profile[1];
-            assert(configuration->threadgroupWidth(parameters) == profile[4]);
+            assert(configuration->prepassThreadgroup(parameters).width == profile[4]);
             // Include an odd-sized pass under the same profile: dispatch shape
             // is configuration-wide, not selected from each pass's extent.
             for (bool fullExtent : {true, false}) {
@@ -2360,7 +2362,7 @@ struct JitterRunner {
                 auto constants = [device newBufferWithBytes:&params length:sizeof(params)
                                                    options:MTLResourceStorageModeShared];
                 auto descriptor = [MTL4ArgumentTableDescriptor new];
-                descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = 7;
+                descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = kFgTextureSlots;
                 descriptor.initializeBindings = YES;
                 auto table = [device newArgumentTableWithDescriptor:descriptor error:&error];
                 [descriptor release];
@@ -2379,7 +2381,7 @@ struct JitterRunner {
                 [initial endEncoding];
                 for (unsigned variant = 0; variant != 2; ++variant) {
                     assert(computePass(buffer, fence, table,
-                        variant ? configuration->threadgroupWidth(parameters) : 8,
+                        variant ? configuration->prepassThreadgroup(parameters) : MTLSizeMake(8, 8, 1),
                         (id<MTLComputePipelineState>)pipeline.get(),
                         {.source = (id<MTLTexture>)source.get(),
                          .destination = (id<MTLTexture>)(variant ? selected : baseline).get()},
@@ -4880,7 +4882,7 @@ int main() {
             auto allocator = [device newCommandAllocator];
             auto buffer = [device newCommandBuffer]; auto fence = [device newFence];
             auto descriptor = [MTL4ArgumentTableDescriptor new];
-            descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = 7;
+            descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = kFgTextureSlots;
             descriptor.initializeBindings = YES;
             auto table = [device newArgumentTableWithDescriptor:descriptor error:&error];
             [descriptor release];
@@ -4896,19 +4898,19 @@ int main() {
             auto initial = [buffer computeCommandEncoder];
             [initial updateFence:fence afterEncoderStages:MTLStageDispatch];
             [initial endEncoding];
-            assert(computePass(buffer, fence, table, 8,
+            assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
                 (id<MTLComputePipelineState>)motionPipeline.get(),
                 {.source = (id<MTLTexture>)input.get(), .destination = (id<MTLTexture>)split.get(),
                  .auxiliary0 = (id<MTLTexture>)inputDepth.get(),
                  .auxiliary1 = (id<MTLTexture>)outputDepth.get()},
                 constants, 0, parameters[1], execution->objects));
-            assert(computePass(buffer, fence, table, 8,
+            assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
                 (id<MTLComputePipelineState>)fusedPipeline.get(),
                 {.source = (id<MTLTexture>)input.get(), .destination = (id<MTLTexture>)fused.get(),
                  .auxiliary0 = (id<MTLTexture>)inputDepth.get(),
                  .auxiliary1 = (id<MTLTexture>)outputDepth.get()},
                 constants, 0, parameters[0], execution->objects));
-            assert(computePass(buffer, fence, table, 8,
+            assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
                 (id<MTLComputePipelineState>)previousPipeline.get(),
                 {.source = (id<MTLTexture>)input.get(), .destination = (id<MTLTexture>)previous.get()},
                 constants, 0, parameters[0], execution->objects));
@@ -5014,7 +5016,7 @@ int main() {
                     auto allocator = [device newCommandAllocator];
                     auto buffer = [device newCommandBuffer]; auto fence = [device newFence];
                     auto descriptor = [MTL4ArgumentTableDescriptor new];
-                    descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = 7;
+                    descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = kFgTextureSlots;
                     descriptor.initializeBindings = YES;
                     auto table = [device newArgumentTableWithDescriptor:descriptor error:&error];
                     [descriptor release];
@@ -5031,19 +5033,19 @@ int main() {
                     [initial updateFence:fence afterEncoderStages:MTLStageDispatch];
                     [initial endEncoding];
                     auto& retained = execution->objects;
-                    assert(computePass(buffer, fence, table, 8,
+                    assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
                         (id<MTLComputePipelineState>)depthPipeline.get(),
                         {.source = (id<MTLTexture>)caseDepth.get(),
                          .destination = (id<MTLTexture>)splitDepth.get()},
                         constants, 0, depth, retained));
-                    assert(computePass(buffer, fence, table, 8,
+                    assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
                         (id<MTLComputePipelineState>)motionPipeline.get(),
                         {.source = (id<MTLTexture>)sourceMotion.get(),
                          .destination = (id<MTLTexture>)splitMotion.get(),
                          .auxiliary0 = (id<MTLTexture>)caseDepth.get(),
                          .auxiliary1 = (id<MTLTexture>)motionDepth.get()},
                         constants, 0, motion, retained));
-                    assert(computePass(buffer, fence, table, 8,
+                    assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
                         (id<MTLComputePipelineState>)fusedPipeline.get(),
                         {.source = (id<MTLTexture>)sourceMotion.get(),
                          .destination = (id<MTLTexture>)fusedMotion.get(),
@@ -5086,7 +5088,7 @@ int main() {
             auto allocator = [device newCommandAllocator];
             auto buffer = [device newCommandBuffer]; auto fence = [device newFence];
             auto descriptor = [MTL4ArgumentTableDescriptor new];
-            descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = 7;
+            descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = kFgTextureSlots;
             descriptor.initializeBindings = YES;
             auto table = [device newArgumentTableWithDescriptor:descriptor error:&error];
             [descriptor release];
@@ -5103,17 +5105,17 @@ int main() {
             [initial updateFence:fence afterEncoderStages:MTLStageDispatch];
             [initial endEncoding];
             auto& retained = execution->objects;
-            assert(computePass(buffer, fence, table, 8,
+            assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
                 (id<MTLComputePipelineState>)decodePipeline.get(),
                 {.source = (id<MTLTexture>)sourceScene.get(),
                  .destination = (id<MTLTexture>)splitScene.get()},
                 constants, 0, parameters[0], retained));
-            assert(computePass(buffer, fence, table, 8,
+            assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
                 (id<MTLComputePipelineState>)decodePipeline.get(),
                 {.source = (id<MTLTexture>)sourceUi.get(),
                  .destination = (id<MTLTexture>)splitUi.get()},
                 constants, sizeof(FgParams), parameters[1], retained));
-            assert(computePass(buffer, fence, table, 8,
+            assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
                 (id<MTLComputePipelineState>)decodePair.get(),
                 {.source = (id<MTLTexture>)sourceScene.get(),
                  .destination = (id<MTLTexture>)fusedScene.get(),
@@ -5129,6 +5131,120 @@ int main() {
             [buffer release]; [allocator release];
         }
         std::printf("FG fused preprocessing: %u cases, all pixels bitwise equal\n", cases);
+
+        // Production prepass: scene (and UI) decode plus depth/motion
+        // normalization in one dispatch must equal the split kernels exactly.
+        auto prepassPipeline = makePipeline(device, library, @"yaagl_fg_prepass");
+        auto prepassUiPipeline = makePipeline(device, library, @"yaagl_fg_prepass_ui");
+        assert(prepassPipeline && prepassUiPipeline);
+        unsigned prepassCases = 0;
+        for (unsigned transfer = 0; transfer < 3; ++transfer)
+            for (unsigned camera = 0; camera < 3; ++camera)
+                for (bool withUi : {false, true}) {
+                    FgParams parameters[4]{};
+                    auto& scene = parameters[0]; auto& uiP = parameters[1];
+                    auto& depth = parameters[2]; auto& motion = parameters[3];
+                    for (auto* p : {&scene, &uiP}) {
+                        p->extent[0] = 17; p->extent[1] = 13; p->transfer = transfer;
+                        p->minLuminance = 1; p->maxLuminance = 1000;
+                    }
+                    scene.sourceOrigin[0] = 2; scene.sourceOrigin[1] = 1;
+                    uiP.sourceOrigin[0] = 5; uiP.sourceOrigin[1] = 3;
+                    depth.extent[0] = motion.extent[0] = 17;
+                    depth.extent[1] = motion.extent[1] = 13;
+                    depth.sourceExtent[0] = 7; depth.sourceExtent[1] = 5;
+                    depth.depthDilation = camera != 0;
+                    depth.sourceJitterUv[0] = -.5f / 7; depth.sourceJitterUv[1] = .5f / 5;
+                    motion.sourceExtent[0] = 11; motion.sourceExtent[1] = 9;
+                    motion.sourceJitterUv[0] = depth.sourceJitterUv[0];
+                    motion.sourceJitterUv[1] = depth.sourceJitterUv[1];
+                    motion.motionTargetExtent[0] = 11; motion.motionTargetExtent[1] = 9;
+                    motion.outputExtent[0] = 17; motion.outputExtent[1] = 13;
+                    motion.motionScale[0] = 11; motion.motionScale[1] = 9;
+                    motion.motionVectorsInvalidValuePresent = camera == 2;
+                    motion.motionVectorsInvalidValue = -.5f;
+                    motion.reconstructCameraMotion = camera != 0;
+                    for (unsigned i = 0; i < 16; ++i) motion.clipToPreviousClip[i] = i % 5 == 0 ? 1 : 0;
+                    motion.clipToPreviousClip[8] = .375f; motion.clipToPreviousClip[11] = .5f;
+                    auto make = [&](MTLPixelFormat format, unsigned w, unsigned h) {
+                        return format == MTLPixelFormatR32Float
+                            ? uniformTexture(device, format, w, h, 0.f, usage)
+                            : format == MTLPixelFormatRG16Float
+                                ? uniformTexture(device, format, w, h, std::array<std::uint16_t, 2>{}, usage)
+                                : uniformTexture(device, format, w, h, std::array<std::uint16_t, 4>{}, usage);
+                    };
+                    auto sScene = make(MTLPixelFormatRGBA16Float, 17, 13), fScene = make(MTLPixelFormatRGBA16Float, 17, 13);
+                    auto sUi = make(MTLPixelFormatRGBA16Float, 17, 13), fUi = make(MTLPixelFormatRGBA16Float, 17, 13);
+                    auto sDepth = make(MTLPixelFormatR32Float, 17, 13), fDepth = make(MTLPixelFormatR32Float, 17, 13);
+                    auto sMotion = make(MTLPixelFormatRG16Float, 17, 13), fMotion = make(MTLPixelFormatRG16Float, 17, 13);
+                    auto constants = [device newBufferWithBytes:parameters length:sizeof(parameters)
+                                                        options:MTLResourceStorageModeShared];
+                    auto allocator = [device newCommandAllocator];
+                    auto buffer = [device newCommandBuffer]; auto fence = [device newFence];
+                    auto descriptor = [MTL4ArgumentTableDescriptor new];
+                    descriptor.maxBufferBindCount = 1; descriptor.maxTextureBindCount = kFgTextureSlots;
+                    descriptor.initializeBindings = YES;
+                    auto table = [device newArgumentTableWithDescriptor:descriptor error:&error];
+                    [descriptor release];
+                    assert(constants && allocator && buffer && fence && table && !error);
+                    [buffer beginCommandBufferWithAllocator:allocator];
+                    auto execution = std::make_shared<ExecutionLease::Impl>();
+                    execution->prepared = std::make_shared<PreparedFrame::Impl>();
+                    execution->prepared->configuration = std::make_shared<Configuration>();
+                    execution->prepared->configuration->device = Object(device);
+                    execution->objects = {sourceScene, sourceUi, sourceDepth, sourceMotion,
+                        sScene, fScene, sUi, fUi, sDepth, fDepth, sMotion, fMotion,
+                        Object(constants), Object(table)};
+                    assert(execution->makeResident(buffer));
+                    auto initial = [buffer computeCommandEncoder];
+                    [initial updateFence:fence afterEncoderStages:MTLStageDispatch];
+                    [initial endEncoding];
+                    auto& retained = execution->objects;
+                    // Split reference: the same kernels production used before fusion.
+                    if (withUi) {
+                        assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
+                            (id<MTLComputePipelineState>)decodePair.get(),
+                            {.source = (id<MTLTexture>)sourceScene.get(),
+                             .destination = (id<MTLTexture>)sScene.get(),
+                             .auxiliary0 = (id<MTLTexture>)sourceUi.get(),
+                             .auxiliary1 = (id<MTLTexture>)sUi.get()},
+                            constants, 0, scene, retained));
+                    } else {
+                        assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
+                            (id<MTLComputePipelineState>)decodePipeline.get(),
+                            {.source = (id<MTLTexture>)sourceScene.get(),
+                             .destination = (id<MTLTexture>)sScene.get()},
+                            constants, 0, scene, retained));
+                    }
+                    assert(computePass(buffer, fence, table, MTLSizeMake(8, 8, 1),
+                        (id<MTLComputePipelineState>)fusedPipeline.get(),
+                        {.source = (id<MTLTexture>)sourceMotion.get(),
+                         .destination = (id<MTLTexture>)sMotion.get(),
+                         .auxiliary0 = (id<MTLTexture>)sourceDepth.get(),
+                         .auxiliary1 = (id<MTLTexture>)sDepth.get()},
+                        constants, 2 * sizeof(FgParams), depth, retained));
+                    const std::array<id<MTLTexture>, kFgTextureSlots> bindings{
+                        (id<MTLTexture>)sourceScene.get(), (id<MTLTexture>)fScene.get(),
+                        (id<MTLTexture>)sourceMotion.get(), (id<MTLTexture>)fMotion.get(),
+                        (id<MTLTexture>)sourceDepth.get(), (id<MTLTexture>)fDepth.get(),
+                        withUi ? (id<MTLTexture>)sourceUi.get() : nil,
+                        withUi ? (id<MTLTexture>)fUi.get() : nil};
+                    // An odd 16-wide grid exercises the partial threadgroups production uses.
+                    assert(encodeComputePass(buffer, fence, table, MTLSizeMake(16, 8, 1),
+                        (id<MTLComputePipelineState>)(withUi ? prepassUiPipeline : prepassPipeline).get(),
+                        bindings, constants, 0, scene, retained, nil, false));
+                    complete(queue, buffer);
+                    equalPixels<std::array<std::uint16_t, 4>>(sScene, fScene);
+                    if (withUi) equalPixels<std::array<std::uint16_t, 4>>(sUi, fUi);
+                    equalPixels<std::uint32_t>(sDepth, fDepth);
+                    equalPixels<std::array<std::uint16_t, 2>>(sMotion, fMotion);
+                    ++prepassCases;
+                    execution.reset();
+                    [constants release]; [table release]; [fence release];
+                    [buffer release]; [allocator release];
+                }
+        std::printf("FG production prepass: %u cases, all pixels bitwise equal to split kernels\n",
+                    prepassCases);
         [library release]; [queue release]; [device release];
     }
 }
