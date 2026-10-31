@@ -247,9 +247,9 @@ void dx12SafetyFixture() {
         auto owner = std::make_shared<State>(
             [&](Key) -> void* { ++compiled; return &pipeline; },
             [&](std::function<void()> job) { queued.push_back(std::move(job)); });
-        rt.pipelines.emplace(native.data(), Pipeline{owner, &device, 1});
-        rt.roots.emplace(&root, Root{true, &device, 1});
-        rt.lists.emplace(list.data(), List{true, {}});
+        rt.pipelines.with(native.data(), [&](auto& map) { map.emplace(native.data(), Pipeline{owner, &device, 1}); });
+        rt.roots.with(&root, [&](auto& map) { map.emplace(&root, Root{true, &device, 1}); });
+        rt.lists.with(list.data(), [&](auto& map) { map.emplace(list.data(), List{true, {}}); });
         original.draw = reinterpret_cast<std::uintptr_t>(&dx12DrawFixture);
         original.drawIndexed = reinterpret_cast<std::uintptr_t>(&dx12DrawIndexedFixture);
         original.reset = reinterpret_cast<std::uintptr_t>(&dx12ResetFixture);
@@ -269,20 +269,20 @@ void dx12SafetyFixture() {
             assert(dx12Emitted == before + 2 && queued.empty() && compiled == 0);
             ++rejected;
         };
-        rt.roots.erase(&root);
+        rt.roots.with(&root, [&](auto& map) { map.erase(&root); });
         reject("missing root");
-        rt.roots.emplace(&root, Root{false, &device, 1});
+        rt.roots.with(&root, [&](auto& map) { map.emplace(&root, Root{false, &device, 1}); });
         reject("UAV-capable root");
-        rt.roots.at(&root).safe = true;
-        rt.roots.at(&root).device = &otherDevice;
+        rt.roots.with(&root, [&](auto& map) { map.at(&root).safe = true; });
+        rt.roots.with(&root, [&](auto& map) { map.at(&root).device = &otherDevice; });
         reject("different root device");
-        rt.roots.at(&root).device = &device;
-        rt.roots.at(&root).id = 2;
+        rt.roots.with(&root, [&](auto& map) { map.at(&root).device = &device; });
+        rt.roots.with(&root, [&](auto& map) { map.at(&root).id = 2; });
         reject("different root identity");
-        rt.roots.at(&root).id = 1;
-        rt.lists.erase(list.data());
+        rt.roots.with(&root, [&](auto& map) { map.at(&root).id = 1; });
+        rt.lists.with(list.data(), [&](auto& map) { map.erase(list.data()); });
         reject("unregistered command list");
-        rt.lists.emplace(list.data(), List{false, {}});
+        rt.lists.with(list.data(), [&](auto& map) { map.emplace(list.data(), List{false, {}}); });
         reject("uninitialized command list");
         dx12ResetResult = -1;
         assert(reset(list.data(), nullptr, nullptr) == -1);
@@ -303,7 +303,7 @@ void dx12SafetyFixture() {
         reject("failed reset preserves active query");
         dx12ResetResult = 0;
         assert(reset(list.data(), nullptr, nullptr) == 0);
-        assert(rt.lists.at(list.data()).queries.empty());
+        assert(rt.lists.with(list.data(), [&](auto& map) { return map.at(list.data()).queries.empty(); }));
         put(list, 0x70, std::uint32_t{1});
         reject("bundle");
         put(list, 0x70, std::uint32_t{0});
@@ -367,9 +367,9 @@ void dx12SafetyFixture() {
         assert(dx12Emitted == before + 3 && compiled == 1);
         owner->stop();
         owner->wait();
-        rt.pipelines.erase(native.data());
-        rt.roots.erase(&root);
-        rt.lists.erase(list.data());
+        rt.pipelines.with(native.data(), [&](auto& map) { map.erase(native.data()); });
+        rt.roots.with(&root, [&](auto& map) { map.erase(&root); });
+        rt.lists.with(list.data(), [&](auto& map) { map.erase(list.data()); });
         enabled = false;
         [fresh release]; [texture release];
         std::printf("DX12 safety gates: %u rejected conditions, direct/indexed and pending/ready controls passed\n",
@@ -624,12 +624,12 @@ int main() {
         });
         enabled = true;
         {
-            std::lock_guard lock(rt.mutex);
+            const auto pipelinesLocked = rt.pipelines.lockAll();
             auto legacy = std::async(std::launch::async, [&] {
                 return getRenderPipeline(native.data(), 2, 0x46);
             });
             // Before any managed owner exists, legacy lookup must not wait on
-            // the owner-map mutex. The future is the bounded completion signal.
+            // any owner-map shard. The future is the bounded completion signal.
             ready(legacy);
             assert(legacy.get());
         }
@@ -651,6 +651,63 @@ int main() {
         dispatch_sync_f(rt.queue, nullptr, [](void*) {});
         dispatch_release(rt.queue);
         rt.queue = nullptr;
+        enabled = false;
+    }
+
+    // Warm PSOs that alternate on one thread are served from the thread's ready
+    // cache without any registry shard. Retirement still invalidates each slot.
+    {
+        auto& rt = runtime();
+        std::array<std::array<std::uint8_t, 0x710>, 3> owners{};
+        std::array<int, 3> compiledPipelines{};
+        std::array<std::shared_ptr<State>, 3> states;
+        original.getRenderPipelineState = reinterpret_cast<std::uintptr_t>(+[](void*, std::uint32_t, std::uint64_t) -> void* {
+            return nullptr; // Never reached: every owner is sidecar-managed.
+        });
+        enabled = true;
+        for (std::size_t i = 0; i < owners.size(); ++i) {
+            states[i] = std::make_shared<State>([&, i](Key) -> void* { return &compiledPipelines[i]; },
+                [](std::function<void()> job) { job(); });
+            states[i]->request({2, 0x46}, false);
+            rt.pipelines.with(owners[i].data(), [&](auto& map) {
+                map.emplace(owners[i].data(), Pipeline{states[i], nullptr, 1});
+            });
+        }
+        for (std::size_t i = 0; i < owners.size(); ++i)
+            assert(getRenderPipeline(owners[i].data(), 2, 0x46) == &compiledPipelines[i]);
+        auto warmThread = std::async(std::launch::async, [&] {
+            for (std::size_t i = 0; i < owners.size(); ++i)
+                assert(getRenderPipeline(owners[i].data(), 2, 0x46) == &compiledPipelines[i]);
+            std::promise<void> locked;
+            auto lockedSignal = locked.get_future();
+            std::promise<void> release;
+            auto holder = std::async(std::launch::async, [&] {
+                const auto pipelinesLocked = rt.pipelines.lockAll();
+                locked.set_value();
+                release.get_future().wait();
+            });
+            ready(lockedSignal);
+            for (unsigned round = 0; round < 4; ++round)
+                for (std::size_t i = 0; i < owners.size(); ++i)
+                    assert(getRenderPipeline(owners[i].data(), 2, 0x46) == &compiledPipelines[i]);
+            release.set_value();
+            ready(holder);
+            holder.get();
+            // A retired owner's slot must miss even though its address is cached.
+            states[1]->stop();
+            states[1]->wait();
+            rt.pipelines.with(owners[1].data(), [&](auto& map) { map.erase(owners[1].data()); });
+            assert(getRenderPipeline(owners[1].data(), 2, 0x46) == nullptr);
+            assert(getRenderPipeline(owners[0].data(), 2, 0x46) == &compiledPipelines[0]);
+            return true;
+        });
+        ready(warmThread);
+        assert(warmThread.get());
+        for (std::size_t i : {std::size_t{0}, std::size_t{2}}) {
+            states[i]->stop();
+            states[i]->wait();
+            rt.pipelines.with(owners[i].data(), [&](auto& map) { map.erase(owners[i].data()); });
+        }
         enabled = false;
     }
 
@@ -692,10 +749,10 @@ int main() {
         for (unsigned i = 0; i < dynamicPipelines.size(); ++i)
             warm->request({2, 0x46 | (std::uint64_t(i + 1) << 8)}, false);
         cold->request({2, 0x46}, true);
-        rt.pipelines.emplace(warmPSO.data(), Pipeline{warm, &device, 1});
-        rt.pipelines.emplace(coldPSO.data(), Pipeline{cold, &device, 1});
-        rt.roots.emplace(&root, Root{true, &device, 1});
-        rt.lists.emplace(list.data(), List{true, {}});
+        rt.pipelines.with(warmPSO.data(), [&](auto& map) { map.emplace(warmPSO.data(), Pipeline{warm, &device, 1}); });
+        rt.pipelines.with(coldPSO.data(), [&](auto& map) { map.emplace(coldPSO.data(), Pipeline{cold, &device, 1}); });
+        rt.roots.with(&root, [&](auto& map) { map.emplace(&root, Root{true, &device, 1}); });
+        rt.lists.with(list.data(), [&](auto& map) { map.emplace(list.data(), List{true, {}}); });
         original.draw = reinterpret_cast<std::uintptr_t>(&dx12DrawFixture);
         enabled = true;
         for (std::uint64_t frame = 1; frame <= 5; ++frame) {
@@ -721,9 +778,11 @@ int main() {
         ready(primedSignal);
         primedSignal.get();
         {
-            std::lock_guard lock(rt.mutex);
+            const auto pipelinesLocked = rt.pipelines.lockAll();
+            const auto rootsLocked = rt.roots.lockAll();
+            const auto listsLocked = rt.lists.lockAll();
             proceed.set_value();
-            ready(warmDraws); // A hot draw must progress without this unrelated lock.
+            ready(warmDraws); // A hot draw must progress without any registry shard.
             warmDraws.get();
         }
         assert(dx12Emitted == emittedBefore + 6);
@@ -735,7 +794,7 @@ int main() {
         auto replacement = std::make_shared<State>([&](Key) -> void* { return &replacementPipeline; },
             [&](std::function<void()> job) { compileReplacement = std::move(job); });
         replacement->request({2, 0x46}, true);
-        rt.pipelines.emplace(warmPSO.data(), Pipeline{replacement, &device, 1});
+        rt.pipelines.with(warmPSO.data(), [&](auto& map) { map.emplace(warmPSO.data(), Pipeline{replacement, &device, 1}); });
         // The same native address now names a pending owner, not cached readiness.
         assert(skipDraw(list.data()));
         compileReplacement();
@@ -753,10 +812,10 @@ int main() {
         assert(!skipDraw(list.data()));
         cold->stop();
         cold->wait();
-        rt.pipelines.erase(warmPSO.data());
-        rt.pipelines.erase(coldPSO.data());
-        rt.roots.erase(&root);
-        rt.lists.erase(list.data());
+        rt.pipelines.with(warmPSO.data(), [&](auto& map) { map.erase(warmPSO.data()); });
+        rt.pipelines.with(coldPSO.data(), [&](auto& map) { map.erase(coldPSO.data()); });
+        rt.roots.with(&root, [&](auto& map) { map.erase(&root); });
+        rt.lists.with(list.data(), [&](auto& map) { map.erase(list.data()); });
         enabled = false;
         [texture release];
     }
@@ -811,7 +870,11 @@ int main() {
 
     @autoreleasepool {
         auto& rt = runtime();
-        std::lock_guard lock(rt.mutex);
+        // Target history never consults the PSO, root, list or query registries.
+        const auto pipelinesLocked = rt.pipelines.lockAll();
+        const auto rootsLocked = rt.roots.lockAll();
+        const auto listsLocked = rt.lists.lockAll();
+        const auto queriesLocked = rt.dx11Queries.lockAll();
         std::array<std::uint8_t, 0x400> list{};
         const std::uint32_t count = 1;
         std::memcpy(list.data() + 0x3f4, &count, sizeof(count));
@@ -1059,7 +1122,7 @@ int main() {
             assert(draw());
         }
         {
-            std::lock_guard lock(rt.mutex);
+            const auto queriesLocked = rt.dx11Queries.lockAll();
             auto warmDraw = std::async(std::launch::async, draw);
             ready(warmDraw);
             assert(warmDraw.get());

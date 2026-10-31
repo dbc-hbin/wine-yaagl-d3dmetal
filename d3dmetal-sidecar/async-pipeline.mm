@@ -13,6 +13,7 @@
 #include <set>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "async-pipeline.hpp"
@@ -111,9 +112,33 @@ struct Ready {
         return pipeline != nullptr;
     }
 };
-Ready& readyTicket() {
-    static thread_local Ready ticket;
-    return ticket;
+// Recently ready owners on this thread, matched by native PSO. Draws that
+// alternate between a few warm PSOs skip every registry lock. Entries retain
+// only the owner handle; stop() invalidates their revision before retirement.
+struct ReadyCache {
+    std::array<Ready, 8> slots{};
+    std::size_t next = 0;
+
+    Ready* find(void* native) noexcept {
+        for (auto& slot : slots)
+            if (slot.native == native) return &slot;
+        return nullptr;
+    }
+
+    bool matches(void* native, Key key) {
+        auto* slot = find(native);
+        return slot && slot->matches(native, key);
+    }
+
+    void store(Ready value) {
+        auto* slot = find(value.native);
+        if (!slot) slot = &slots[next++ % slots.size()];
+        *slot = std::move(value);
+    }
+};
+ReadyCache& readyCache() {
+    static thread_local ReadyCache cache;
+    return cache;
 }
 struct Root {
     bool safe;
@@ -124,13 +149,50 @@ struct List {
     bool initialized = false;
     std::set<std::tuple<std::uintptr_t, std::uint32_t, std::uint32_t>> queries;
 };
+
+// Native-address keyed map split across independently locked shards. Each
+// entry is owned by one native object, so callers only need per-entry
+// consistency; unrelated objects never serialize on one process-wide mutex.
+template<class Value>
+class Registry {
+    static constexpr std::size_t kShards = 16;
+    struct alignas(64) Shard {
+        std::mutex mutex;
+        std::unordered_map<void*, Value> map;
+    };
+    std::array<Shard, kShards> shards_;
+
+    Shard& shard(const void* key) noexcept {
+        // Native objects are at least 16-byte aligned; mix higher bits too.
+        const auto value = reinterpret_cast<std::uintptr_t>(key);
+        return shards_[((value >> 4) ^ (value >> 12)) % kShards];
+    }
+
+public:
+    // Runs access(map) with the key's shard locked. No native work, waiting
+    // or other registry lock may happen inside access.
+    template<class Access>
+    decltype(auto) with(void* key, Access access) {
+        auto& entry = shard(key);
+        std::lock_guard lock(entry.mutex);
+        return access(entry.map);
+    }
+
+    // Holds every shard. Regression tests use it to prove a path never touches
+    // this registry; production code must not call it.
+    std::array<std::unique_lock<std::mutex>, kShards> lockAll() {
+        std::array<std::unique_lock<std::mutex>, kShards> locks;
+        for (std::size_t i = 0; i < kShards; ++i) locks[i] = std::unique_lock(shards_[i].mutex);
+        return locks;
+    }
+};
+
 struct Runtime {
-    std::mutex mutex;
     std::atomic<bool> managedPipelinePublished{false};
-    std::unordered_map<void*, Pipeline> pipelines;
-    std::unordered_map<void*, Root> roots;
-    std::unordered_map<void*, List> lists;
-    std::unordered_map<void*, std::set<void*>> dx11Queries;
+    Registry<Pipeline> pipelines;
+    Registry<Root> roots;
+    Registry<List> lists;
+    Registry<std::set<void*>> dx11Queries;
     std::atomic<std::uint64_t> frame{1};
     std::atomic<std::uint64_t> queued{0}, ready{0}, failed{0}, skipped{0}, synchronous{0};
     dispatch_queue_t queue = nullptr;
@@ -154,9 +216,10 @@ std::shared_ptr<State> stateFor(void* native) {
     // Monotonic: a DX11-only process never needs this DX12 owner map. Publish
     // before any managed PSO/job escapes; never race retirement by resetting it.
     if (!rt.managedPipelinePublished.load(std::memory_order_acquire)) return nullptr;
-    std::lock_guard lock(rt.mutex);
-    const auto found = rt.pipelines.find(native);
-    return found == rt.pipelines.end() ? nullptr : found->second.state;
+    return rt.pipelines.with(native, [&](auto& map) {
+        const auto found = map.find(native);
+        return found == map.end() ? nullptr : found->second.state;
+    });
 }
 
 void recordSynchronous(void* native) {
@@ -184,18 +247,18 @@ void* getRenderPipeline(void* native, std::uint32_t flags, std::uint64_t formats
         return nullptr;
     }
     if (enabled) {
-        auto& ready = readyTicket();
+        auto& cache = readyCache();
         const Key key{flags, formats};
-        if (ready.matches(native, key)) {
+        if (auto* ready = cache.find(native); ready && ready->matches(native, key)) {
             recordSynchronous(native);
-            return ready.pipeline;
+            return ready->pipeline;
         }
         if (auto state = stateFor(native)) {
             recordSynchronous(native);
             const auto result = state->request(key, false);
             if (result.status == Status::Ready) {
                 if (const auto revision = state->readyRevision(key))
-                    ready = {native, key, state, revision, result.pipeline};
+                    cache.store({native, key, state, revision, result.pipeline});
             }
             return result.pipeline;
         }
@@ -240,8 +303,9 @@ void graphicsCtor(void* native, void* device, const void* description) {
         });
     {
         auto& rt = runtime();
-        std::lock_guard lock(rt.mutex);
-        rt.pipelines.emplace(native, Pipeline{state, device, field<std::uint32_t>(description, 8)});
+        rt.pipelines.with(native, [&](auto& map) {
+            map.emplace(native, Pipeline{state, device, field<std::uint32_t>(description, 8)});
+        });
         rt.managedPipelinePublished.store(true, std::memory_order_release);
     }
     // Publish all static constructor writes before admitting any worker.
@@ -253,9 +317,7 @@ void graphicsDestroy(void* native) {
         if (auto state = stateFor(native)) {
             state->stop();
             state->wait();
-            auto& rt = runtime();
-            std::lock_guard lock(rt.mutex);
-            rt.pipelines.erase(native);
+            runtime().pipelines.with(native, [&](auto& map) { map.erase(native); });
         }
     }
     reinterpret_cast<Destroy>(original.graphicsDestroy)(native);
@@ -270,36 +332,29 @@ void rootCtor(void* root, void* device, const void* bytes, std::uint32_t length)
         safe = rootHasNoUAV(parsed);
         if (parsed) releaseRoot(parsed);
     }
-    auto& rt = runtime();
-    std::lock_guard lock(rt.mutex);
-    rt.roots.insert_or_assign(root, Root{safe, static_cast<std::uint8_t*>(device) + 0x18,
-                                      field<std::uint32_t>(root, 0x610)});
+    runtime().roots.with(root, [&](auto& map) {
+        map.insert_or_assign(root, Root{safe, static_cast<std::uint8_t*>(device) + 0x18,
+                                        field<std::uint32_t>(root, 0x610)});
+    });
 }
 
 void rootDestroy(void* root) {
-    if (enabled) {
-        auto& rt = runtime();
-        std::lock_guard lock(rt.mutex);
-        rt.roots.erase(root);
-    }
+    if (enabled) runtime().roots.with(root, [&](auto& map) { map.erase(root); });
     reinterpret_cast<Destroy>(original.rootDestroy)(root);
 }
 
 std::int32_t __attribute__((ms_abi)) reset(void* list, void* allocator, void* initialPipeline) {
     const auto result = reinterpret_cast<Reset>(original.reset)(list, allocator, initialPipeline);
-    if (enabled && result >= 0) {
-        auto& rt = runtime();
-        std::lock_guard lock(rt.mutex);
-        rt.lists.insert_or_assign(list, List{true, {}});
-    }
+    if (enabled && result >= 0)
+        runtime().lists.with(list, [&](auto& map) { map.insert_or_assign(list, List{true, {}}); });
     return result;
 }
 
 void __attribute__((ms_abi)) beginQuery(void* list, void* heap, std::uint32_t type, std::uint32_t index) {
     if (enabled) {
-        auto& rt = runtime();
-        std::lock_guard lock(rt.mutex);
-        rt.lists[list].queries.emplace(reinterpret_cast<std::uintptr_t>(heap), type, index);
+        runtime().lists.with(list, [&](auto& map) {
+            map[list].queries.emplace(reinterpret_cast<std::uintptr_t>(heap), type, index);
+        });
     }
     reinterpret_cast<Query>(original.beginQuery)(list, heap, type, index);
 }
@@ -307,21 +362,17 @@ void __attribute__((ms_abi)) beginQuery(void* list, void* heap, std::uint32_t ty
 void __attribute__((ms_abi)) endQuery(void* list, void* heap, std::uint32_t type, std::uint32_t index) {
     reinterpret_cast<Query>(original.endQuery)(list, heap, type, index);
     if (enabled) {
-        auto& rt = runtime();
-        std::lock_guard lock(rt.mutex);
-        const auto found = rt.lists.find(list);
-        // Timestamp EndQuery without BeginQuery cannot decrement another query.
-        if (found != rt.lists.end())
-            found->second.queries.erase({reinterpret_cast<std::uintptr_t>(heap), type, index});
+        runtime().lists.with(list, [&](auto& map) {
+            const auto found = map.find(list);
+            // Timestamp EndQuery without BeginQuery cannot decrement another query.
+            if (found != map.end())
+                found->second.queries.erase({reinterpret_cast<std::uintptr_t>(heap), type, index});
+        });
     }
 }
 
 void listDestroy(void* list) {
-    if (enabled) {
-        auto& rt = runtime();
-        std::lock_guard lock(rt.mutex);
-        rt.lists.erase(list);
-    }
+    if (enabled) runtime().lists.with(list, [&](auto& map) { map.erase(list); });
     reinterpret_cast<Destroy>(original.listDestroy)(list);
 }
 
@@ -492,39 +543,49 @@ bool skipDraw(void* list) {
     std::shared_ptr<State> state;
     Key key{};
     bool eligible = false;
-    auto& ready = readyTicket();
+    auto& cache = readyCache();
     const bool validKey = field<std::uint32_t>(list, 0x3f4) <= 8;
     if (validKey) {
         key = dynamicKey(list, native);
-        if (ready.matches(native, key)) return false;
+        if (cache.matches(native, key)) return false;
     }
-    {
-        auto& rt = runtime();
-        std::lock_guard lock(rt.mutex);
-        const auto pipeline = rt.pipelines.find(native);
-        if (pipeline == rt.pipelines.end()) return false;
-        // Retain the owner in the same lookup used for eligibility. No native
-        // compilation or waiting may run while the runtime mutex is held.
+    auto& rt = runtime();
+    // Each lookup locks only its own shard. Every entry is owned by the native
+    // object being drawn, so a per-entry snapshot preserves the old decision.
+    // No native compilation or waiting runs while a shard is held.
+    void* pipelineDevice = nullptr;
+    std::uint32_t rootId = 0;
+    rt.pipelines.with(native, [&](auto& map) {
+        const auto pipeline = map.find(native);
+        if (pipeline == map.end()) return;
         state = pipeline->second.state;
-        if (validKey) {
-            void* compiled = nullptr;
-            if (const auto revision = state->readyRevision(key, &compiled)) {
-                // Only positive registry-backed readiness is cached. stop()
-                // invalidates it before native destruction/address reuse.
-                ready = {native, key, state, revision, compiled};
-                return false;
-            }
+        pipelineDevice = pipeline->second.device;
+        rootId = pipeline->second.rootId;
+    });
+    if (!state) return false;
+    if (validKey) {
+        void* compiled = nullptr;
+        if (const auto revision = state->readyRevision(key, &compiled)) {
+            // Only positive registry-backed readiness is cached. stop()
+            // invalidates it before native destruction/address reuse.
+            cache.store({native, key, state, revision, compiled});
+            return false;
         }
-        const auto root = rt.roots.find(field<void*>(list, 0xe48));
-        const auto commands = rt.lists.find(list);
-        eligible = root != rt.roots.end() && root->second.safe &&
-            root->second.device == pipeline->second.device &&
-            root->second.id == pipeline->second.rootId &&
-            commands != rt.lists.end() && commands->second.initialized && commands->second.queries.empty() &&
-            field<std::uint32_t>(list, 0x70) == 0 && // Direct lists, not bundles.
-            field<std::uint32_t>(native, 0x44) == 0 &&
-            !field<std::uint8_t>(native, 0x32e) && !field<std::uint8_t>(list, 0x428);
     }
+    void* rootKey = field<void*>(list, 0xe48);
+    const bool rootMatches = rt.roots.with(rootKey, [&](auto& map) {
+        const auto root = map.find(rootKey);
+        return root != map.end() && root->second.safe &&
+            root->second.device == pipelineDevice && root->second.id == rootId;
+    });
+    const bool listReady = rootMatches && rt.lists.with(list, [&](auto& map) {
+        const auto commands = map.find(list);
+        return commands != map.end() && commands->second.initialized && commands->second.queries.empty();
+    });
+    eligible = listReady &&
+        field<std::uint32_t>(list, 0x70) == 0 && // Direct lists, not bundles.
+        field<std::uint32_t>(native, 0x44) == 0 &&
+        !field<std::uint8_t>(native, 0x32e) && !field<std::uint8_t>(list, 0x428);
     if (eligible) eligible = targets(list, false);
     if (eligible && state->request(key, true).status == Status::Pending) {
         auto& rt = runtime();
@@ -615,11 +676,11 @@ bool dx11SkipDraw(void* context, const DX11Attachments& attachments) {
     for (std::size_t stage = 0; stage < 5; ++stage)
         if (field<std::uint64_t>(context, 0x94f8 + stage * 8)) return false;
     auto& rt = runtime();
-    {
-        std::lock_guard lock(rt.mutex);
-        const auto queries = rt.dx11Queries.find(context);
-        if (queries != rt.dx11Queries.end() && !queries->second.empty()) return false;
-    }
+    const bool activeQueries = rt.dx11Queries.with(context, [&](auto& map) {
+        const auto queries = map.find(context);
+        return queries != map.end() && !queries->second.empty();
+    });
+    if (activeQueries) return false;
     if (!dx11Targets(attachments, false)) return false;
     const auto skipped = ++rt.skipped;
     if (logging && (skipped == 1 || (skipped & (skipped - 1)) == 0))
@@ -669,11 +730,7 @@ void __attribute__((ms_abi)) dx11DrawIndexedInstanced(void* context, std::uint32
 void __attribute__((ms_abi)) dx11Begin(void* context, void* query) {
     if (!enabled) { reinterpret_cast<DX11Query>(original.dx11Begin)(context, query); return; }
     DX11ContextLock lock(context);
-    {
-        auto& rt = runtime();
-        std::lock_guard historyLock(rt.mutex);
-        rt.dx11Queries[context].insert(query);
-    }
+    runtime().dx11Queries.with(context, [&](auto& map) { map[context].insert(query); });
     reinterpret_cast<DX11Query>(original.dx11Begin)(context, query);
 }
 
@@ -681,21 +738,17 @@ void __attribute__((ms_abi)) dx11End(void* context, void* query) {
     if (!enabled) { reinterpret_cast<DX11Query>(original.dx11End)(context, query); return; }
     DX11ContextLock lock(context);
     reinterpret_cast<DX11Query>(original.dx11End)(context, query);
-    auto& rt = runtime();
-    std::lock_guard historyLock(rt.mutex);
-    const auto found = rt.dx11Queries.find(context);
-    if (found != rt.dx11Queries.end()) {
-        found->second.erase(query);
-        if (found->second.empty()) rt.dx11Queries.erase(found);
-    }
+    runtime().dx11Queries.with(context, [&](auto& map) {
+        const auto found = map.find(context);
+        if (found != map.end()) {
+            found->second.erase(query);
+            if (found->second.empty()) map.erase(found);
+        }
+    });
 }
 
 void dx11Destroy(void* context, void* vtt) {
-    if (enabled) {
-        auto& rt = runtime();
-        std::lock_guard lock(rt.mutex);
-        rt.dx11Queries.erase(context);
-    }
+    if (enabled) runtime().dx11Queries.with(context, [&](auto& map) { map.erase(context); });
     reinterpret_cast<DX11Destroy>(original.dx11Destroy)(context, vtt);
 }
 
