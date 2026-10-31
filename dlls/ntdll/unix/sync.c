@@ -2510,6 +2510,16 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
     /* if alertable, we need to query the server */
     if (alertable)
     {
+        /* With msync the per-thread alert object is in shared memory: wait on
+         * it locally and enter the server only when an APC is pending. */
+        if (do_msync() && inproc_device_fd >= 0)
+        {
+            NtYieldExecution();
+            if ((status = linux_wait_objs( inproc_device_fd, 0, NULL, WaitAny,
+                                           get_inproc_alert_fd(), timeout )) == STATUS_TIMEOUT)
+                status = STATUS_SUCCESS;
+            return status;
+        }
         /* Since server_wait will result in an unconditional implicit yield,
            we never return STATUS_NO_YIELD_PERFORMED */
         if ((status = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, timeout )) == STATUS_TIMEOUT)
