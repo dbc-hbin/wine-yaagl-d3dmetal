@@ -1083,7 +1083,6 @@ struct ExecutionLease::Impl {
         if (residency) {
             if (@available(macOS 15.0, *)) {
                 auto set = (id<MTLResidencySet>)residency.get();
-                [set endResidency];
                 [set removeAllAllocations];
                 [set commit];
             }
@@ -1119,7 +1118,10 @@ struct ExecutionLease::Impl {
                 if ([object.get() conformsToProtocol:@protocol(MTLAllocation)])
                     [set addAllocation:(id<MTLAllocation>)object.get()];
             [set commit];
-            [set requestResidency];
+            // Attaching the committed set to the buffer makes these allocations
+            // resident for its execution. An eager CPU-side requestResidency
+            // cost 1-3 ms per FG encode and did not change GPU time; SR uses the
+            // same attach-only contract.
             [(id<MTL4CommandBuffer>)buffer useResidencySet:set];
             return true;
         }
