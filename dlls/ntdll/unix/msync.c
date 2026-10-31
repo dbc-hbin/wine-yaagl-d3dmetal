@@ -182,8 +182,11 @@ struct semaphore
     unsigned short msync_type;
     unsigned short refcount;
     int multiple_waiters;
+    unsigned int direct_waiters;
+    unsigned int reserved[3];
 };
-C_ASSERT(sizeof(struct semaphore) == 16);
+C_ASSERT(sizeof(struct semaphore) == MSYNC_SHM_OBJECT_SIZE);
+C_ASSERT(offsetof(struct semaphore, direct_waiters) == 16);
 
 struct event
 {
@@ -192,8 +195,11 @@ struct event
     unsigned short msync_type;
     unsigned short refcount;
     int multiple_waiters;
+    unsigned int direct_waiters;
+    unsigned int reserved[3];
 };
-C_ASSERT(sizeof(struct event) == 16);
+C_ASSERT(sizeof(struct event) == MSYNC_SHM_OBJECT_SIZE);
+C_ASSERT(offsetof(struct event, direct_waiters) == 16);
 
 struct mutex
 {
@@ -202,8 +208,11 @@ struct mutex
     unsigned short msync_type;
     unsigned short refcount;
     int multiple_waiters;
+    unsigned int direct_waiters;
+    unsigned int reserved[3];
 };
-C_ASSERT(sizeof(struct mutex) == 16);
+C_ASSERT(sizeof(struct mutex) == MSYNC_SHM_OBJECT_SIZE);
+C_ASSERT(offsetof(struct mutex, direct_waiters) == 16);
 
 typedef struct
 {
@@ -305,6 +314,7 @@ static inline mach_msg_return_t server_unregister_wait( unsigned int msgh_id, un
 static inline NTSTATUS msync_wait_single( int obj, void *obj_shm,
                                           ULONGLONG *end, int tid )
 {
+    struct event *object = obj_shm;
     int ret, val = 0;
     ULONGLONG ns_timeleft = 0;
 
@@ -323,9 +333,17 @@ static inline NTSTATUS msync_wait_single( int obj, void *obj_shm,
             if (!ns_timeleft) return STATUS_TIMEOUT;
         }
 
+        /* Pair with signal_all(): either the signal sees our published intent,
+         * or this final value check sees the signal before entering the kernel. */
+        __atomic_add_fetch( &object->direct_waiters, 1, __ATOMIC_RELAXED );
+        __atomic_thread_fence( __ATOMIC_SEQ_CST );
         if (__atomic_load_n( (int *)obj_shm, __ATOMIC_ACQUIRE ) != val)
+        {
+            __atomic_sub_fetch( &object->direct_waiters, 1, __ATOMIC_RELAXED );
             return STATUS_PENDING;
+        }
         ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, ns_timeleft );
+        __atomic_sub_fetch( &object->direct_waiters, 1, __ATOMIC_RELAXED );
     } while (ret == -EINTR || ret == -EFAULT);
 
     if (ret == -ETIMEDOUT)
@@ -709,7 +727,9 @@ static inline void signal_all( void *shm, unsigned int shm_idx )
     __thread static mach_msg_header_t send_header;
     struct event *event_obj = (struct event *)shm;
 
-    __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, shm, 0 );
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+    if (__atomic_load_n( &event_obj->direct_waiters, __ATOMIC_ACQUIRE ))
+        __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, shm, 0 );
 
     if (!__atomic_load_n( &event_obj->multiple_waiters, __ATOMIC_SEQ_CST ))
         return;

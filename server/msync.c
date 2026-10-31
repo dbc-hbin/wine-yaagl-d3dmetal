@@ -523,7 +523,11 @@ struct msync_shm
     unsigned short msync_type;
     unsigned short refcount;
     int multiple_waiters;
+    unsigned int direct_waiters;
+    unsigned int reserved[3];
 };
+C_ASSERT(sizeof(struct msync_shm) == MSYNC_SHM_OBJECT_SIZE);
+C_ASSERT(offsetof(struct msync_shm, direct_waiters) == 16);
 
 static pthread_mutex_t shm_index_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int free_shm_idx = UINT32_MAX;
@@ -618,7 +622,9 @@ static inline mach_msg_return_t signal_all( unsigned int shm_idx, int *shm )
     static mach_msg_header_t send_header;
     struct msync_shm *obj = (struct msync_shm *)shm;
 
-    __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, (void *)shm, 0 );
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+    if (__atomic_load_n( &obj->direct_waiters, __ATOMIC_ACQUIRE ))
+        __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, (void *)shm, 0 );
     if (!__atomic_load_n( &obj->multiple_waiters, __ATOMIC_SEQ_CST ))
         return MACH_MSG_SUCCESS;
 
@@ -1063,6 +1069,7 @@ static unsigned int msync_alloc_shm( int low, int high, enum msync_type type )
     shm->high = high;
     shm->msync_type = type;
     shm->multiple_waiters = 0;
+    shm->direct_waiters = 0;
     __atomic_store_n( &shm->refcount, 1, __ATOMIC_RELEASE );
     if (allocated_new && !(shm_idx % MSYNC_SHM_OBJECTS_PER_PAGE) &&
         getenv("WINE_MSYNC_TEST_TRACE") && getenv("WINE_MSYNC_TEST_TRACE")[0] == '1' &&
@@ -1096,7 +1103,11 @@ struct msync_event
     unsigned short msync_type;
     unsigned short refcount;
     int multiple_waiters;
+    unsigned int direct_waiters;
+    unsigned int reserved[3];
 };
+C_ASSERT(sizeof(struct msync_event) == MSYNC_SHM_OBJECT_SIZE);
+C_ASSERT(offsetof(struct msync_event, direct_waiters) == 16);
 
 void msync_set_event( struct msync *msync )
 {
@@ -1120,7 +1131,11 @@ struct mutex
     unsigned short msync_type;
     unsigned short refcount;
     int multiple_waiters;
+    unsigned int direct_waiters;
+    unsigned int reserved[3];
 };
+C_ASSERT(sizeof(struct mutex) == MSYNC_SHM_OBJECT_SIZE);
+C_ASSERT(offsetof(struct mutex, direct_waiters) == 16);
 
 void msync_abandon_mutexes( thread_id_t tid )
 {
@@ -1134,8 +1149,8 @@ void msync_abandon_mutexes( thread_id_t tid )
         {
             if (debug_level)
                 fprintf( stderr, "msync_abandon_mutexes() idx=%d\n", msync->shm_idx );
-            mutex->tid = ~0;
             mutex->count = 0;
+            __atomic_store_n( &mutex->tid, ~0, __ATOMIC_RELEASE );
             signal_all ( msync->shm_idx, (int *)mutex );
         }
     }

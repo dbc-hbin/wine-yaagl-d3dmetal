@@ -83,6 +83,7 @@ PROLOGUE = r'''
 #define MAXIMUM_WAIT_OBJECTS 64
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define max(a, b) ((a) > (b) ? (a) : (b))
+#define C_ASSERT(expr) _Static_assert(expr, #expr)
 
 /* Kernel boundary capture: mach_msg is renamed so every send performed by the
  * production bodies lands in the harness recorder and every receive is
