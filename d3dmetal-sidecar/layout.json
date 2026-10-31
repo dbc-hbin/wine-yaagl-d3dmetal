@@ -1,5 +1,5 @@
 {
-  "formatVersion": 34,
+  "formatVersion": 35,
   "source": {
     "sha256": "a64950e8324cec32c9a442daa1fafd03823bd199fdd84fee5c73679b5fe86660",
     "machUuid": "4418ec47c3f03285a05615d87d785ffe",
@@ -19,7 +19,7 @@
   },
   "constructorVerification": {
     "markerOffset": 5114432,
-    "markerHex": "594141474c42335349444563617222",
+    "markerHex": "594141474c42335349444563617223",
     "description": "GPTK4b3 feature and opt-in async graphics dispatch; workers use the original native pipeline and shader caches."
   },
   "textCave": {
@@ -495,6 +495,30 @@
       "gateHex": "48833d9035080000740e4c8b1d8735080041ffa328010000",
       "trampolineHex": "4883ec38488b5708e9ac09baff",
       "dispatchFieldOffset": 296
+    },
+    {
+      "id": "ComputeCtor",
+      "entryOffset": 1193676,
+      "gateOffset": 5114304,
+      "trampolineOffset": 5114328,
+      "continuationOffset": 1193681,
+      "originalHex": "5541574156",
+      "entryPatchHex": "e9efd23b00",
+      "gateHex": "48833d5035080000740e4c8b1d4735080041ffa330010000",
+      "trampolineHex": "5541574156e9ef2cc4ff",
+      "dispatchFieldOffset": 304
+    },
+    {
+      "id": "ComputeCompile",
+      "entryOffset": 1194576,
+      "gateOffset": 5114368,
+      "trampolineOffset": 5114392,
+      "continuationOffset": 1194581,
+      "originalHex": "5541574156",
+      "entryPatchHex": "e9abcf3b00",
+      "gateHex": "48833d1035080000740e4c8b1d0735080041ffa338010000",
+      "trampolineHex": "5541574156e93330c4ff",
+      "dispatchFieldOffset": 312
     }
   ],
   "fenceAbi": {
@@ -535,7 +559,7 @@
     {
       "id": "B3TextMarker",
       "offset": 5114432,
-      "expectedHex": "594141474c42335349444563617222"
+      "expectedHex": "594141474c42335349444563617223"
     },
     {
       "id": "CacheFileOpenBody",
@@ -618,5 +642,5 @@
       "expectedHex": "ff25ea001500ff25ec001500ff25ee001500ff25f0001500ff25f2001500"
     }
   ],
-  "patchedPayloadSha256": "0ebe6b203f241bcf0b9cb20fee434c2542765d1ca5893018660b5ef05da8a6f8"
+  "patchedPayloadSha256": "1c242f6c39d01e318bafd31b2a59a856ea2dd4497c6b118319e66ac601ca80cc"
 }

@@ -50,7 +50,7 @@ const sources = sourcePaths.map((path) => ({
 }));
 const layout = JSON.parse(readFileSync(resolve(sourceDirectory, "layout.json"), "utf8"));
 const hookNames = layout.hooks.map(hook => hook.id);
-if (layout.formatVersion !== 34 || new Set(hookNames).size !== hookNames.length ||
+if (layout.formatVersion !== 35 || new Set(hookNames).size !== hookNames.length ||
     layout.hooks.some((hook, index) => !/^[A-Za-z][A-Za-z0-9]*$/.test(hook.id) ||
         hook.dispatchFieldOffset !== index * layout.dispatch.pointerSize)) {
   throw new Error("unsupported beta3 sidecar dispatch layout");

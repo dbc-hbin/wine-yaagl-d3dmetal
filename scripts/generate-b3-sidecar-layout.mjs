@@ -76,8 +76,10 @@ const hooks = [
   ["DX11UnpackFenceCompletion", 0x1cafb9, "534889fb488b3f"],
   ["PublicMultipleFenceCompletion", 0x71380, "4883ec388b442460"],
   ["UnpackMultipleFenceCompletion", 0x81349, "4883ec38488b5708"],
+  ["ComputeCtor", 0x1236cc, "5541574156"],
+  ["ComputeCompile", 0x123a50, "5541574156"],
 ];
-const formatVersion = 34;
+const formatVersion = 35;
 const gateStart = 0x4e0040;
 const slot = 0x563f18;
 const markerOffset = gateStart + 0xa00;

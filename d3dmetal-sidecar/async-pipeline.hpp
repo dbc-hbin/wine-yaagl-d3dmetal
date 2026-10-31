@@ -22,6 +22,8 @@ struct Hooks {
     std::uintptr_t dx11Begin;
     std::uintptr_t dx11End;
     std::uintptr_t dx11Destroy;
+    std::uintptr_t computeCtor;
+    std::uintptr_t computeCompile;
 };
 
 Hooks initialize(const std::uint8_t* image, const Hooks& originals);

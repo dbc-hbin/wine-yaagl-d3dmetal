@@ -74,6 +74,10 @@ const fenceLifetime = [
   ["PublicMultipleFenceCompletion", 0x71380, "4883ec388b442460"],
   ["UnpackMultipleFenceCompletion", 0x81349, "4883ec38488b5708"],
 ];
+const computeAsync = [
+  ["ComputeCtor", 0x1236cc, "5541574156"],
+  ["ComputeCompile", 0x123a50, "5541574156"],
+];
 const cacheBodies = [
   ["CacheFileOpenBody", 0x93010, 224, "0709631664859b472a3f7096c19df4bf15ce2154bdbfffdaec43fad7e0d37c86"],
   ["CacheFileCloseBody", 0x930f0, 76, "0f2fb214603171bc57894c2ae33040c0a50cfee8b4df7a43b4ef81f05200325b"],
@@ -147,15 +151,15 @@ function assertRetainedRoutes(patched) {
   }
 }
 
-await test("format 34 retains all 29 existing gates and appends native fence lifetime gates", () => {
-  assert.equal(layout.formatVersion, 34);
+await test("format 35 retains all 38 existing gates and appends compute pipeline gates", () => {
+  assert.equal(layout.formatVersion, 35);
   assert.equal(layout.source.sha256, "a64950e8324cec32c9a442daa1fafd03823bd199fdd84fee5c73679b5fe86660");
   assert.equal(layout.source.machUuid, "4418ec47c3f03285a05615d87d785ffe");
   assert.equal(layout.constructorVerification.markerHex,
-    Buffer.from("YAAGLB3SIDEcar\x22", "ascii").toString("hex"));
+    Buffer.from("YAAGLB3SIDEcar\x23", "ascii").toString("hex"));
   assert.equal(layout.dispatch.pointerSize, 8);
   const expected = [...retained, ...asynchronous, ...completion, ...presentation, ...latency,
-    ...cacheLifetime, ...fenceLifetime];
+    ...cacheLifetime, ...fenceLifetime, ...computeAsync];
   assert.deepEqual(layout.hooks.map(hook => [hook.id, hook.entryOffset, hook.originalHex]), expected);
   assert.deepEqual(layout.hooks.map(hook => hook.dispatchFieldOffset), expected.map((_, index) => index * 8));
   assert.deepEqual(layout.hooks.map(hook => hook.gateOffset), expected.map((_, index) => 0x4e0040 + index * 0x40));
@@ -332,6 +336,18 @@ await test("the complete former 29-gate format 33 payload is rejected", () => {
   legacy.fill(0, layout.constructorVerification.markerOffset,
     layout.constructorVerification.markerOffset + layout.constructorVerification.markerHex.length / 2);
   Buffer.from("YAAGLB3SIDEcar\x21", "ascii").copy(legacy, 0x4e07c0);
+  rejects(legacy);
+});
+
+await test("the complete former 38-gate format 34 payload is rejected", () => {
+  const legacy = applyD3DMetalSidecarPatch(pristine);
+  for (const hook of layout.hooks.slice(38)) {
+    Buffer.from(hook.originalHex, "hex").copy(legacy, hook.entryOffset);
+    legacy.fill(0, hook.gateOffset, hook.gateOffset + 0x40);
+  }
+  legacy.fill(0, layout.constructorVerification.markerOffset,
+    layout.constructorVerification.markerOffset + layout.constructorVerification.markerHex.length / 2);
+  Buffer.from("YAAGLB3SIDEcar\x22", "ascii").copy(legacy, layout.constructorVerification.markerOffset);
   rejects(legacy);
 });
 

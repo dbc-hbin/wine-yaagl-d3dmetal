@@ -151,6 +151,8 @@ __attribute__((constructor)) void initialize() noexcept {
             .dx11Begin = original(layout::Hook::DX11Begin),
             .dx11End = original(layout::Hook::DX11End),
             .dx11Destroy = original(layout::Hook::DX11Destroy),
+            .computeCtor = original(layout::Hook::ComputeCtor),
+            .computeCompile = original(layout::Hook::ComputeCompile),
         });
         const auto latencyHooks = latency::initialize(base, {
             .present = asyncHooks.present,
@@ -193,6 +195,7 @@ __attribute__((constructor)) void initialize() noexcept {
             fenceHooks.dx12Native, fenceHooks.dx12Unpack,
             fenceHooks.dx11Public, fenceHooks.dx11Native, fenceHooks.dx11Unpack,
             fenceHooks.multiplePublic, fenceHooks.multipleUnpack,
+            asyncHooks.computeCtor, asyncHooks.computeCompile,
         };
         auto& slot = *reinterpret_cast<std::uintptr_t*>(const_cast<std::uint8_t*>(base) + layout::kDataSlot);
         std::atomic_ref<std::uintptr_t>(slot).store(

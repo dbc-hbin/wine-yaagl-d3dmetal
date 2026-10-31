@@ -312,6 +312,53 @@ void graphicsCtor(void* native, void* device, const void* description) {
     for (const auto key : keys) state->request(key, true);
 }
 
+using ComputeCtor = void (*)(void*, void*, const void*);
+using ComputeCompile = void (*)(void*, bool);
+// Native D3DMComputePipelineState fields read below (pinned beta3):
+// +0x28 failed, +0x38 in-flight background compile gate, +0x3c its count,
+// +0x48 + 16 * variant: {pipeline, compiling byte at +8, ready byte at +9}.
+thread_local void* computeConstruction = nullptr;
+
+void computeCompile(void* native, bool variant) {
+    // DX12's constructor compiles variant 0 synchronously; defer only that call.
+    if (enabled && !variant && computeConstruction == native) return;
+    reinterpret_cast<ComputeCompile>(original.computeCompile)(native, variant);
+}
+
+void computeCtor(void* native, void* device, const void* description) {
+    if (!enabled || field<std::uint32_t>(device, 0x58) != 2) {
+        reinterpret_cast<ComputeCtor>(original.computeCtor)(native, device, description);
+        return;
+    }
+    void* const previous = std::exchange(computeConstruction, native);
+    reinterpret_cast<ComputeCtor>(original.computeCtor)(native, device, description);
+    computeConstruction = previous;
+    // A failed stage compile already published the native no-op state.
+    if (field<std::uint8_t>(native, 0x28)) return;
+    auto* bytes = static_cast<std::uint8_t*>(native);
+    // Use the native DX11 gate: the destructor waits for +0x38 to clear before
+    // releasing the pipelines, so the object outlives this worker.
+    std::atomic_ref<std::uint8_t>(bytes[0x38]).store(1, std::memory_order_relaxed);
+    std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(bytes + 0x3c))
+        .fetch_add(1, std::memory_order_release);
+    ++runtime().queued;
+    dispatch_async_f(runtime().queue, native, [](void* context) {
+        @autoreleasepool {
+            auto* object = static_cast<std::uint8_t*>(context);
+            // A recording thread that needs it first runs the same native
+            // single-flight compile and waits on the ready byte.
+            reinterpret_cast<ComputeCompile>(original.computeCompile)(object, false);
+            ++runtime().ready;
+            if (std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(object + 0x3c))
+                    .fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::atomic_ref<std::uint8_t> gate(object[0x38]);
+                gate.store(0, std::memory_order_release);
+                gate.notify_one();
+            }
+        }
+    });
+}
+
 void graphicsDestroy(void* native) {
     if (enabled) {
         if (auto state = stateFor(native)) {
@@ -774,6 +821,8 @@ Hooks initialize(const std::uint8_t* image, const Hooks& originals) {
         .dx11Begin = reinterpret_cast<std::uintptr_t>(&dx11Begin),
         .dx11End = reinterpret_cast<std::uintptr_t>(&dx11End),
         .dx11Destroy = reinterpret_cast<std::uintptr_t>(&dx11Destroy),
+        .computeCtor = reinterpret_cast<std::uintptr_t>(&computeCtor),
+        .computeCompile = reinterpret_cast<std::uintptr_t>(&computeCompile),
     };
     const char* option = std::getenv("YAAGL_D3DMETAL_ASYNC");
     if (!option || std::strcmp(option, "1") != 0) return hooks;
@@ -798,7 +847,7 @@ Hooks initialize(const std::uint8_t* image, const Hooks& originals) {
     logging = option && std::strcmp(option, "1") == 0;
     runtime().queue = dispatch_queue_create("yaagl.d3dmetal.graphics-pipelines", DISPATCH_QUEUE_CONCURRENT);
     enabled = true;
-    if (logging) std::fprintf(stderr, "[D3DMetal async] enabled: DX12 MPL and DX11 direct/indexed, no UAVs, 5-frame target history\n");
+    if (logging) std::fprintf(stderr, "[D3DMetal async] enabled: DX12 MPL and DX11 direct/indexed, no UAVs, 5-frame target history; DX12 compute PSOs compile in the background\n");
     return hooks;
 }
 } // namespace yaagl::pso::async_pipeline

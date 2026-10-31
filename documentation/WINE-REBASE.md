@@ -111,7 +111,7 @@ every later HUD-less color configuration. Preserve sparse IDs, out-of-order
 completion, direct-dispatch retries and exact native snapshot retirement; a newer
 completed ID is not permission to discard an older pending Prepare.
 
-`d3dmetal-sidecar/layout.json` is beta3-specific format 34 with marker `YAAGLB3SIDEcar\x22`, no additional `binaryPatches`, and 38 dispatch slots. The original four retain their order:
+`d3dmetal-sidecar/layout.json` is beta3-specific format 35 with marker `YAAGLB3SIDEcar\x23`, no additional `binaryPatches`, and 40 dispatch slots. The original four retain their order:
 
 1. `GetContainingOutput`
 2. `SetFullscreenState`
