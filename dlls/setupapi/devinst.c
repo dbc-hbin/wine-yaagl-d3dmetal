@@ -811,7 +811,11 @@ static struct device *create_device(struct DeviceInfoSet *set,
     tmp = wcsrchr(device->instanceId, '\\');
     *tmp = 0;
     wcsupr(device->instanceId);
-    wcslwr(tmp + 1);
+    /* Wwise matches MMDevice endpoint IDs using an uppercase substring. */
+    if (!wcscmp(device->instanceId, L"SWD\\MMDEVAPI"))
+        wcsupr(tmp + 1);
+    else
+        wcslwr(tmp + 1);
     *tmp = '\\';
     device->set = set;
     device->key = SETUPDI_CreateDevKey(device);
