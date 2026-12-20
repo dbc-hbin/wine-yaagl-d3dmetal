@@ -138,8 +138,7 @@ void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
     input.mi.time           = time;
     input.mi.dwExtraInfo    = 0;
 
-    NtUserSendHardwareInput(hwnd, macdrv_gcmouse_input_active() ? SEND_HWMSG_RAWINPUT : 0,
-                            &input, (LPARAM)raw);
+    NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, (LPARAM)raw);
 }
 
 

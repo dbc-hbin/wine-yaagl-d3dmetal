@@ -400,7 +400,8 @@ static BOOL is_unix_console_handle( HANDLE handle )
  *           spawn_process
  */
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
-                               int unixdir, char *winedebug, const struct pe_image_info *pe_info )
+                               int unixdir, char *winedebug, const struct pe_image_info *pe_info,
+                               const char *unix_name )
 {
     NTSTATUS status = STATUS_SUCCESS;
     int stdin_fd = -1, stdout_fd = -1;
@@ -441,7 +442,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
             }
             argv = build_argv( &params->CommandLine, 2 );
 
-            exec_wineloader( argv, socketfd, pe_info );
+            exec_wineloader( argv, socketfd, pe_info, unix_name );
             _exit(1);
         }
 
@@ -470,11 +471,16 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
 NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
 {
     pid_t pid, wret;
-    int fd[2], status, err;
+    int fd[2], status, err, pipe_ret = -1;
 
 #ifdef HAVE_PIPE2
-    if (pipe2( fd, O_CLOEXEC ) == -1)
+#ifdef __APPLE__
+    if (__builtin_available(macOS 27.0, *)) pipe_ret = pipe2( fd, O_CLOEXEC );
+#else
+    pipe_ret = pipe2( fd, O_CLOEXEC );
 #endif
+#endif
+    if (pipe_ret == -1)
     {
         if (pipe(fd) == -1) return STATUS_TOO_MANY_OPENED_FILES;
         fcntl( fd[0], F_SETFD, FD_CLOEXEC );
@@ -564,13 +570,18 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
                                const RTL_USER_PROCESS_PARAMETERS *params )
 {
     pid_t pid;
-    int fd[2], stdin_fd = -1, stdout_fd = -1;
+    int fd[2], stdin_fd = -1, stdout_fd = -1, pipe_ret = -1;
     char **argv;
     NTSTATUS status = STATUS_SUCCESS;
 
 #ifdef HAVE_PIPE2
-    if (pipe2( fd, O_CLOEXEC ) == -1)
+#ifdef __APPLE__
+    if (__builtin_available(macOS 27.0, *)) pipe_ret = pipe2( fd, O_CLOEXEC );
+#else
+    pipe_ret = pipe2( fd, O_CLOEXEC );
 #endif
+#endif
+    if (pipe_ret == -1)
     {
         if (pipe(fd) == -1) return STATUS_TOO_MANY_OPENED_FILES;
         fcntl( fd[0], F_SETFD, FD_CLOEXEC );
@@ -884,7 +895,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     /* create the child process */
 
-    if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
+    if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info, unix_name ))) goto done;
 
     close( socketfd[0] );
     socketfd[0] = -1;

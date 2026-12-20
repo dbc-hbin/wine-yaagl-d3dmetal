@@ -1,0 +1,50 @@
+{
+  "release": {
+    "version": "4.0b4",
+    "license": {
+      "name": "License.rtf",
+      "sha256": "5abb2d059be217663b00e8fd37e14411d374e11d17e3b744eebd49b8d17118c8"
+    },
+    "acknowledgements": {
+      "name": "Acknowledgements.rtf",
+      "sha256": "6f3aa835f6d0d06f89997d0a346a209e39a8105521fd939e096c5b24dc0cb0a6"
+    }
+  },
+  "hashes": {
+    "pristineD3DMetal": "f7c888006694680da02f52050204eece7bb8317d7ea0f17c6067f35d6145be76",
+    "pristineConverter": "16af2f1b754a248ab1ec029fbce9690c72fef727e1644277054721ddc9afc723"
+  },
+  "resources": {
+    "Info.plist": "b99a083ebc65865a30b2bc7c4b1db2eaeb4c4fd278a070b5f88fc3266f8c8322",
+    "LICENSE": "553d0035773ddd1590045f8fdc3a4c6ead31e36336721aeca8421e88ed1c9f80",
+    "MPLShaders.metallib": "b6bd1fc2c8e71a54270d40675b9561263de6390d96a77f1f0e3e2b0c303e8437",
+    "default.metallib": "277e4b953e88d7c35e640ab872f362072518d79b6efe0a377ccdcab9249b73c8",
+    "libdxccontainer.dylib": "31a92751853a6229df805327a0858039544ecf4cb6739feb7494e47c548476f6",
+    "libdxcompiler.dylib": "7953ed7860ed8a690ccbbd2d20093103cb17d5bc412cacb6f820ed893184af88",
+    "libdxilconv.dylib": "49f62f3902845aba42516ab3f803003a601949821a9810e76684c9b2e0e002b4",
+    "libmetalirconverter.dylib": "16af2f1b754a248ab1ec029fbce9690c72fef727e1644277054721ddc9afc723",
+    "version.plist": "00ccf43a60bb61d7173403d2c3abf6560174baeaec81803c7214545248c3c7ca"
+  },
+  "arm64": {
+    "lib/external/CrossArchitecture.framework/Versions/A/CrossArchitecture": "124d02333d0f2dc4c282f6791e7dd0561fd3bd3101ebbdd2863866ba86efe0c9",
+    "lib/wine/aarch64-unix/libcrossarchitecture.so": "66bbc0c74a120be7dd4b15f42e73508127dfedfd0dd72deb0d104e817f9d1a33",
+    "lib/wine/aarch64-windows/d3d10.dll": "e57880cae2aedee5ac3e99969b195b34d372bc79918b414e72647d0a20d3f382",
+    "lib/wine/aarch64-windows/d3d11.dll": "aea8478467eb2c251407c4d9ba26d268c8b9e4f2fd86a61d7c0d1c30e0d05a87",
+    "lib/wine/aarch64-windows/d3d12.dll": "28de7bff7de7d2fc71ca92c883d03e1ed3cb8345a059ef088eeba52e31bb2ae3",
+    "lib/wine/aarch64-windows/d3d12core.dll": "405593cfc1ba380e52003c2334eef627628e25689b07aca1e206e895910e0b99",
+    "lib/wine/aarch64-windows/dxgi.dll": "8fd3b9f3ffaa7d38d0c4f9cb6a65aec8ebdeebdf9dc91fd6b1e7b95700925c6f",
+    "lib/wine/aarch64-windows/libcrossarchitecture.dll": "ac9f3084ebac6506b8712608d78b3bb4afe198edd393106d74df9a09ba3d8144",
+    "lib/wine/aarch64-windows/nvapi64.dll": "c669b3b2f4523c8ca5875e9e45f4b07e98f48d7b04154ee7ac8a883a5bdc5cec",
+    "lib/wine/aarch64-windows/nvngx-on-metalfx.dll": "78b9f78c53d084c2d052d5d98fd3033d4c3a12fb224a8a6ec6b7b50fb7f4a251"
+  },
+  "stock": {
+    "lib/external/libd3dshared.dylib": "359b318b6496b158289904fd672f45d975922bf26ab4f0a4ecf90e53d4f873ac",
+    "lib/wine/x86_64-windows/d3d10.dll": "ef638db45fd7ca5e17da00cc2cf694bcd1f3d13a2ebc5ce3ff8f1c208b2db5f9",
+    "lib/wine/x86_64-windows/d3d11.dll": "ea1c3fbb49a4f2dec7568acd33340eeb018fb0ac1f6f03373846d962dd194185",
+    "lib/wine/x86_64-windows/d3d12.dll": "e46c65863f03947090d80f50d44ec70af6ec6189bd30f8da369e2069e6049eb3",
+    "lib/wine/x86_64-windows/d3d12core.dll": "cfc6ccf82ed332e795565a721c8cf48a854ad268fa96cfd0688953318833865b",
+    "lib/wine/x86_64-windows/dxgi.dll": "ad8cc082eb733f868cce2fe5ec7213385b3fd420f2fb513faca70dfd7ec384a2",
+    "lib/wine/x86_64-windows/nvapi64.dll": "def0c80b7bccce6463115dd320d3992c5c1e2f36a77affcc9cb48c1f7c1c12e9",
+    "lib/wine/x86_64-windows/nvngx-on-metalfx.dll": "4b487e06d38bea1feaa3ac3db6fbfc15b03e583e67a944a13cf4470fbeeb4d11"
+  }
+}

@@ -29,6 +29,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(bitblt);
 
+
 static inline int get_dib_stride(int width, int bpp)
 {
     return ((width * bpp + 31) >> 3) & ~3;
@@ -197,6 +198,7 @@ static void macdrv_surface_destroy(struct window_surface *window_surface)
     struct macdrv_window_surface *surface = get_mac_surface(window_surface);
 
     TRACE("freeing %p\n", surface);
+    macdrv_release_cocoa_window(surface->window);
     free(surface->shape_mask.data);
     if (surface->back_buffer) CFRelease(surface->back_buffer);
     if (surface->front_buffer) CFRelease(surface->front_buffer);
@@ -265,7 +267,7 @@ static struct window_surface *create_surface(HWND hwnd, WineWindow *window, cons
     else
     {
         surface = get_mac_surface(window_surface);
-        surface->window = window;
+        surface->window = macdrv_retain_cocoa_window(window);
         surface->front_buffer = io_surface1;
         surface->back_buffer = io_surface2;
         if (vImageBuffer_Init(&surface->shape_mask, height, width, 32, kvImageNoFlags))

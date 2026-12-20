@@ -33,6 +33,8 @@
 #import "cocoa_event.h"
 #import "cocoa_opengl.h"
 
+#import "d3dmetal_objc.h" /* CW HACK 22435 */
+
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
@@ -263,6 +265,8 @@ static inline BOOL stage_manager_enabled(void)
 
     WineMetalView *_metalView;
     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
+
+@public void *d3dmetal_client_surface;   /* CW HACK 22435 */
 }
 
 @property (readonly, nonatomic) BOOL everHadGLContext;
@@ -288,7 +292,7 @@ static inline BOOL stage_manager_enabled(void)
 @property (readwrite, nonatomic) BOOL preventsAppActivation;
 @property (readwrite, nonatomic) BOOL floating;
 @property (readwrite, nonatomic) BOOL drawnSinceShown;
-@property (readwrite, nonatomic) BOOL closing;
+@property (readwrite, getter=isClosing, nonatomic) BOOL closing;
 @property (readwrite, getter=isFakingClose, nonatomic) BOOL fakingClose;
 @property (retain, nonatomic) NSWindow* latentParentWindow;
 
@@ -315,6 +319,12 @@ static inline BOOL stage_manager_enabled(void)
     - (void) becameIneligibleChild;
 
     - (void) windowDidDrawContent;
+    - (void) postNativeCursorSyncEvent;
+
+    - (void) queueIOSurface:(IOSurface*)surface rect:(CGRect)rect dirty:(CGRect)dirty;
+    - (void) queueShapeChange:(BOOL)hasShape;
+    - (void) applyPendingSurfaceUpdates;
+    - (void) discardPendingSurfaceUpdates;
 
 @end
 
@@ -857,7 +867,11 @@ static inline BOOL stage_manager_enabled(void)
 
     - (CALayer*) makeBackingLayer
     {
+#if defined(__x86_64__) || defined(__aarch64__)
+        CAMetalLayer *layer = [WineMetalLayer layer];   /* CW HACK 22435 */
+#else
         CAMetalLayer *layer = [CAMetalLayer layer];
+#endif
         layer.device = _device;
         layer.framebufferOnly = YES;
         layer.magnificationFilter = kCAFilterNearest;
@@ -877,6 +891,13 @@ static inline BOOL stage_manager_enabled(void)
 @implementation WineWindow
 
     static WineWindow* causing_becomeKeyWindow;
+
+    /* Scheduling state for the main-queue blocks that publish
+       WINDOW_NATIVE_CURSOR_SYNC.  Only the window whose block is still waiting
+       is coalesced, so requests for distinct windows keep their relative order.
+       Every caller runs on the main thread, so no locking is needed. */
+    static WineWindow* pendingNativeCursorSyncWindow;
+    static uint64_t nativeCursorSyncSerial;
 
     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
     @synthesize drawnSinceShown;
@@ -903,6 +924,9 @@ static inline BOOL stage_manager_enabled(void)
                                               defer:YES] autorelease];
 
         if (!window) return nil;
+
+        window->surfaceUpdateLock = [[NSLock alloc] init];
+        if (!window->surfaceUpdateLock) return nil;
 
         /* Standardize windows to eliminate differences between titled and
            borderless windows and between NSWindow and NSPanel. */
@@ -932,6 +956,7 @@ static inline BOOL stage_manager_enabled(void)
            because they give us mouse moves in the background. */
         trackingArea = [[[NSTrackingArea alloc] initWithRect:[contentView bounds]
                                                      options:(NSTrackingMouseMoved |
+                                                              NSTrackingCursorUpdate |
                                                               NSTrackingActiveAlways |
                                                               NSTrackingInVisibleRect)
                                                        owner:window
@@ -971,6 +996,8 @@ static inline BOOL stage_manager_enabled(void)
         [latentChildWindows release];
         [latentParentWindow release];
         [contentViewMaskLayer release];
+        [pendingSurface release];
+        [surfaceUpdateLock release];
         [super dealloc];
     }
 
@@ -1138,6 +1165,33 @@ static inline BOOL stage_manager_enabled(void)
         }
 
         return level;
+    }
+
+    - (void) postNativeCursorSyncEvent
+    {
+        /* Coalesce only consecutive requests for the same window; that block runs
+           after this request and publishes the same event, while requests for
+           distinct windows are always queued so their order is preserved
+           (A, B, A stays A, B, A).  The newest block clears the pending window as
+           it begins, before publishing, so a reentrant request still schedules
+           another block.  Main thread only; the queued block retains the window. */
+        if (pendingNativeCursorSyncWindow == self)
+            return;
+
+        uint64_t serial = ++nativeCursorSyncSerial;
+
+        pendingNativeCursorSyncWindow = self;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (nativeCursorSyncSerial == serial)
+                pendingNativeCursorSyncWindow = nil;
+
+            macdrv_event *event = macdrv_create_event(WINDOW_NATIVE_CURSOR_SYNC, self);
+
+            [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_NATIVE_CURSOR_SYNC) forWindow:self];
+            [queue postEvent:event];
+            macdrv_release_event(event);
+        });
     }
 
     - (void) postDidUnminimizeEvent
@@ -1706,6 +1760,10 @@ static inline BOOL stage_manager_enabled(void)
 
             if (![self isExcludedFromWindowsMenu])
                 [NSApp addWindowsItem:self title:[self title] filename:NO];
+
+            [controller reconcileCursorForCurrentMouseLocation];
+            if (!wasVisible && [self isVisible])
+                [self postNativeCursorSyncEvent];
         }
     }
 
@@ -1755,6 +1813,9 @@ static inline BOOL stage_manager_enabled(void)
             [controller updateFullscreenWindows];
         [controller adjustWindowLevels];
         [NSApp removeWindowsItem:self];
+
+        if (wasVisible && ![self isVisible])
+            [self postNativeCursorSyncEvent];
 
         [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
                                          event_mask_for_type(WINDOW_RESTORE_REQUESTED)
@@ -1810,9 +1871,25 @@ static inline BOOL stage_manager_enabled(void)
            (left, bottom) in a bottom-up space. */
         [[WineApplicationController sharedController] flipRect:&contentRect];
 
-        /* The back end is establishing a new window size and position.  It's
-           not interested in any stale events regarding those that may be sitting
-           in the queue. */
+        /* A later Wine request can echo the inset geometry owned by AppKit.
+           It acknowledges fullscreen, rather than requesting a windowed exit. */
+        if (!exitingFullScreen &&
+            (enteringFullScreen || ([self styleMask] & NSWindowStyleMaskFullScreen)) &&
+            NSEqualRects(contentRect, [self contentRectForFrameRect:self.wine_fractionalFrame]))
+            return;
+
+        if (!NSIsEmptyRect(contentRect) &&
+            (enteringFullScreen || exitingFullScreen || ([self styleMask] & NSWindowStyleMaskFullScreen)))
+        {
+            /* A user-selected native fullscreen Space owns its geometry.
+               Apply the latest Wine request when the user leaves that Space,
+               without entering or exiting native fullscreen on Wine's behalf. */
+            nonFullscreenFrame = [self frameRectForContentRect:contentRect];
+            if (!enteringFullScreen && !exitingFullScreen)
+                [self windowDidResize:nil skipSizeMove:TRUE];
+            return;
+        }
+
         [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_FRAME_CHANGED)
                                forWindow:self];
 
@@ -2448,6 +2525,7 @@ static inline BOOL stage_manager_enabled(void)
         if (!drawnSinceShown)
         {
             drawnSinceShown = YES;
+            [self postNativeCursorSyncEvent];
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self checkTransparency];
             });
@@ -2667,6 +2745,16 @@ static inline BOOL stage_manager_enabled(void)
         return size;
     }
 
+    - (void)cursorUpdate:(NSEvent*)event
+    {
+        /* AppKit routed this event to the authoritative window after updating tracking state. */
+        if (event.window == self)
+        {
+            [[WineApplicationController sharedController] applyCursorForWindow:self];
+            [self postNativeCursorSyncEvent];
+        }
+    }
+
     - (void)windowDidBecomeKey:(NSNotification *)notification
     {
         WineApplicationController* controller = [WineApplicationController sharedController];
@@ -2730,6 +2818,9 @@ static inline BOOL stage_manager_enabled(void)
 
         enteringFullScreen = FALSE;
         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
+        /* AppKit can inset fullscreen below the camera housing. Publish the
+           final content origin and size even if an earlier resize was coalesced. */
+        [self windowDidResize:nil skipSizeMove:TRUE];
         if (pendingOrderOut)
             [self doOrderOut];
     }
@@ -2739,8 +2830,10 @@ static inline BOOL stage_manager_enabled(void)
         TRACE("win %p/%p\n", self.hwnd, self);
 
         exitingFullScreen = FALSE;
+        [self adjustFeaturesForState];
         [self setFrameAndWineFrame:nonFullscreenFrame];
         [self windowDidResize:nil];
+        [self adjustFullScreenBehavior:[self collectionBehavior]];
         if (pendingOrderOut)
             [self doOrderOut];
     }
@@ -2751,6 +2844,10 @@ static inline BOOL stage_manager_enabled(void)
 
         enteringFullScreen = FALSE;
         enteredFullScreenTime = 0;
+        [self setFrameAndWineFrame:nonFullscreenFrame];
+        [self windowDidResize:nil skipSizeMove:FALSE];
+        [self adjustFeaturesForState];
+        [self adjustFullScreenBehavior:[self collectionBehavior]];
         if (pendingOrderOut)
             [self doOrderOut];
     }
@@ -3126,6 +3223,96 @@ static inline BOOL stage_manager_enabled(void)
         return NO;
     }
 
+    - (void) queueIOSurface:(IOSurface*)surface rect:(CGRect)rect dirty:(CGRect)dirty
+    {
+        BOOL schedule;
+
+        [surfaceUpdateLock lock];
+        if (surfaceUpdatesClosed)
+        {
+            [surfaceUpdateLock unlock];
+            return;
+        }
+        pendingDirtyRect = pendingSurface ? CGRectUnion(pendingDirtyRect, dirty) : dirty;
+        pendingSurfaceRect = rect;
+        [surface retain];
+        [pendingSurface release];
+        pendingSurface = surface;
+        schedule = !surfaceUpdateScheduled;
+        surfaceUpdateScheduled = TRUE;
+        [surfaceUpdateLock unlock];
+
+        if (schedule)
+            OnMainThreadAsync(^{ [self applyPendingSurfaceUpdates]; });
+    }
+
+    - (void) queueShapeChange:(BOOL)hasShape
+    {
+        BOOL schedule;
+
+        [surfaceUpdateLock lock];
+        if (surfaceUpdatesClosed)
+        {
+            [surfaceUpdateLock unlock];
+            return;
+        }
+        pendingHasShape = hasShape;
+        pendingShapeUpdate = TRUE;
+        schedule = !surfaceUpdateScheduled;
+        surfaceUpdateScheduled = TRUE;
+        [surfaceUpdateLock unlock];
+
+        if (schedule)
+            OnMainThreadAsync(^{ [self applyPendingSurfaceUpdates]; });
+    }
+
+    - (void) applyPendingSurfaceUpdates
+    {
+        IOSurface* surface;
+        CGRect rect, dirty;
+        BOOL hasShape, updateShape;
+
+        [surfaceUpdateLock lock];
+        surface = pendingSurface;
+        pendingSurface = nil;
+        rect = pendingSurfaceRect;
+        dirty = pendingDirtyRect;
+        hasShape = pendingHasShape;
+        updateShape = pendingShapeUpdate;
+        pendingShapeUpdate = surfaceUpdateScheduled = FALSE;
+        [surfaceUpdateLock unlock];
+
+        if (!self.closing)
+        {
+            WineContentView *view = [self contentView];
+
+            if (surface)
+            {
+                [view setIOSurface:surface];
+                [view setSurfaceRect:cgrect_mac_from_win(rect)];
+                [view setNeedsDisplayInRect:NSRectFromCGRect(cgrect_mac_from_win(dirty))];
+            }
+            if (updateShape)
+            {
+                [view setHasShape:hasShape];
+                [view setNeedsDisplay:YES];
+                [self checkTransparency];
+            }
+        }
+
+        [surface release];
+    }
+
+    - (void) discardPendingSurfaceUpdates
+    {
+        [surfaceUpdateLock lock];
+        surfaceUpdatesClosed = TRUE;
+        [pendingSurface release];
+        pendingSurface = nil;
+        pendingShapeUpdate = FALSE;
+        [surfaceUpdateLock unlock];
+    }
+
 @end
 
 
@@ -3150,6 +3337,16 @@ WineWindow *macdrv_create_cocoa_window(const struct macdrv_window_features* wf,
     return window;
 }
 
+WineWindow *macdrv_retain_cocoa_window(WineWindow *window)
+{
+    return [window retain];
+}
+
+void macdrv_release_cocoa_window(WineWindow *window)
+{
+    [window release];
+}
+
 /***********************************************************************
  *              macdrv_destroy_cocoa_window
  *
@@ -3161,6 +3358,7 @@ void macdrv_destroy_cocoa_window(WineWindow *window)
 {
     OnMainThread(^{
         window.closing = TRUE;
+        [window discardPendingSurfaceUpdates];
         [window doOrderOut];
         [window close];
     });
@@ -3315,19 +3513,7 @@ void macdrv_window_set_io_surface(WineWindow *window, IOSurfaceRef s, CGRect rec
 {
 @autoreleasepool
 {
-    IOSurface* surface = (IOSurface*)s;
-
-    [surface retain];
-
-    OnMainThreadAsync(^{
-        WineContentView *view = [window contentView];
-
-        [view setIOSurface:surface];
-        [view setSurfaceRect:cgrect_mac_from_win(rect)];
-        [view setNeedsDisplayInRect:NSRectFromCGRect(cgrect_mac_from_win(dirty))];
-
-        [surface release];
-    });
+    [window queueIOSurface:(IOSurface*)s rect:rect dirty:dirty];
 }
 }
 
@@ -3339,13 +3525,7 @@ void macdrv_window_shape_changed(WineWindow *window, bool has_shape)
 {
 @autoreleasepool
 {
-    OnMainThreadAsync(^{
-        WineContentView *view = [window contentView];
-
-        [view setHasShape:has_shape];
-        [view setNeedsDisplay:YES];
-        [window checkTransparency];
-    });
+    [window queueShapeChange:has_shape];
 }
 }
 
@@ -3891,6 +4071,20 @@ void macdrv_set_view_backing_size(WineContentView *view, const int backing_size[
 {
     if ([view isKindOfClass:[WineContentView class]])
         [view wine_setBackingSize:backing_size];
+}
+
+/* CW HACK 22435 */
+void *macdrv_get_view_d3dmetal_client_surface(WineContentView *view)
+{
+    if ([view isKindOfClass:[WineContentView class]])
+        return view->d3dmetal_client_surface;
+    return NULL;
+}
+
+void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface)
+{
+    if ([view isKindOfClass:[WineContentView class]])
+        view->d3dmetal_client_surface = client_surface;
 }
 
 /***********************************************************************

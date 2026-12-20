@@ -31,6 +31,10 @@
 #include <stdlib.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __APPLE__
+# include <ifaddrs.h>
+# include <net/if.h>
+#endif
 
 #ifdef HAVE_NETINET_IN_H
 # include <netinet/in.h>
@@ -325,6 +329,33 @@ static NTSTATUS resolv_query( void *args )
     return ret;
 }
 
+#ifdef __APPLE__
+/* Resolve our own Bonjour name locally. Asking mDNS for it can block a
+ * service startup even when the caller explicitly requested DNS only. */
+static void get_interface_addresses( struct get_hostinfo_params *params )
+{
+    struct ifaddrs *list, *entry;
+    BOOL have_ip6 = FALSE;
+
+    if (getifaddrs( &list )) return;
+    for (entry = list; entry; entry = entry->ifa_next)
+    {
+        const struct sockaddr *addr = entry->ifa_addr;
+        if (!addr || !(entry->ifa_flags & IFF_UP) || (entry->ifa_flags & IFF_LOOPBACK)) continue;
+        if (addr->sa_family == AF_INET && !*params->ip4)
+            *params->ip4 = ((const struct sockaddr_in *)addr)->sin_addr.s_addr;
+        if (addr->sa_family == AF_INET6 && !have_ip6)
+        {
+            const struct in6_addr *ip = &((const struct sockaddr_in6 *)addr)->sin6_addr;
+            if (IN6_IS_ADDR_LINKLOCAL( ip )) continue;
+            memcpy( params->ip6, ip, sizeof(*params->ip6) );
+            have_ip6 = TRUE;
+        }
+    }
+    freeifaddrs( list );
+}
+#endif
+
 static NTSTATUS get_hostinfo( void *args )
 {
     struct addrinfo hints = { .ai_flags = AI_CANONNAME }, *result, *next;
@@ -332,13 +363,29 @@ static NTSTATUS get_hostinfo( void *args )
     struct sockaddr_in *ip4;
     struct sockaddr_in6 *ip6;
 
-    *params->name  = 0;
+    /* DllMain only needs the local name. Resolving it can wait on mDNS
+     * while the loader lock is held, blocking unrelated service threads. */
+    if (!params->cname)
+    {
+        if (gethostname( params->name, DNS_MAX_NAME_LENGTH )) return map_h_errno( h_errno );
+        return ERROR_SUCCESS;
+    }
+
     *params->cname = 0;
     *params->ip4   = 0;
     memset( params->ip6, 0, sizeof(*params->ip6) );
 
-    if (gethostname( params->name, DNS_MAX_NAME_LENGTH )) return map_h_errno( h_errno );
-
+#ifdef __APPLE__
+    {
+        size_t len = strlen( params->name );
+        if (len && params->name[len - 1] == '.') len--;
+        if (len >= 6 && !strncasecmp( params->name + len - 6, ".local", 6 ))
+        {
+            get_interface_addresses( params );
+            return ERROR_SUCCESS;
+        }
+    }
+#endif
     if (!getaddrinfo( params->name, NULL, &hints, &result ))
     {
         if (result->ai_canonname) strcpy( params->cname, result->ai_canonname );

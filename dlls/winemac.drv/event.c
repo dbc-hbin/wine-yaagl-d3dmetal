@@ -36,6 +36,7 @@ static const char *dbgstr_event(int type)
 {
     static const char * const event_names[] = {
         "APP_QUIT_REQUESTED",
+        "CLIENT_SURFACE_PRESENTED", /* CW HACK 22435 */
         "DISPLAYS_CHANGED",
         "HOTKEY_PRESS",
         "KEY_PRESS",
@@ -51,6 +52,7 @@ static const char *dbgstr_event(int type)
         "WINDOW_BROUGHT_FORWARD",
         "WINDOW_CLOSE_REQUESTED",
         "WINDOW_DID_UNMINIMIZE",
+        "WINDOW_NATIVE_CURSOR_SYNC",
         "WINDOW_DRAG_BEGIN",
         "WINDOW_DRAG_END",
         "WINDOW_FRAME_CHANGED",
@@ -86,11 +88,13 @@ static macdrv_event_mask get_event_mask(DWORD mask)
     if (mask & QS_POSTMESSAGE)
     {
         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
+        event_mask |= event_mask_for_type(CLIENT_SURFACE_PRESENTED); /* CW HACK 22435 */
         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
         event_mask |= event_mask_for_type(LOST_PASTEBOARD_OWNERSHIP);
         event_mask |= event_mask_for_type(STATUS_ITEM_MOUSE_BUTTON);
         event_mask |= event_mask_for_type(STATUS_ITEM_MOUSE_MOVE);
         event_mask |= event_mask_for_type(WINDOW_DID_UNMINIMIZE);
+        event_mask |= event_mask_for_type(WINDOW_NATIVE_CURSOR_SYNC);
         event_mask |= event_mask_for_type(WINDOW_FRAME_CHANGED);
     }
 
@@ -293,6 +297,11 @@ void macdrv_handle_event(const macdrv_event *event)
     case APP_QUIT_REQUESTED:
         macdrv_app_quit_requested(event);
         break;
+    case CLIENT_SURFACE_PRESENTED:    /* CW HACK 22435 */
+#if defined(__x86_64__) || defined(__aarch64__)
+        macdrv_client_surface_presented(event);
+#endif
+        break;
     case DISPLAYS_CHANGED:
         macdrv_displays_changed(event);
         break;
@@ -333,6 +342,9 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case WINDOW_DID_UNMINIMIZE:
         macdrv_window_did_unminimize(hwnd);
+        break;
+    case WINDOW_NATIVE_CURSOR_SYNC:
+        macdrv_window_native_cursor_sync(event->window);
         break;
     case WINDOW_DRAG_BEGIN:
         macdrv_window_drag_begin(hwnd, event);

@@ -1,0 +1,12 @@
+100 stdcall GetBehaviorValue() yaagl_gptk12.GetBehaviorValue
+101 stdcall D3D12CreateDevice(ptr long ptr ptr) yaagl_create_device
+102 stdcall D3D12GetDebugInterface(ptr ptr) yaagl_gptk12.D3D12GetDebugInterface
+103 stdcall D3D12CoreCreateLayeredDevice() yaagl_gptk12.D3D12CoreCreateLayeredDevice
+104 stdcall D3D12CoreGetLayeredDeviceSize() yaagl_gptk12.D3D12CoreGetLayeredDeviceSize
+105 stdcall D3D12CoreRegisterLayers() yaagl_gptk12.D3D12CoreRegisterLayers
+106 stdcall D3D12CreateRootSignatureDeserializer(ptr long ptr ptr) yaagl_gptk12.D3D12CreateRootSignatureDeserializer
+107 stdcall D3D12CreateVersionedRootSignatureDeserializer(ptr long ptr ptr) yaagl_gptk12.D3D12CreateVersionedRootSignatureDeserializer
+108 stdcall D3D12EnableExperimentalFeatures(long ptr ptr ptr) yaagl_gptk12.D3D12EnableExperimentalFeatures
+109 stdcall D3D12GetInterface(ptr ptr ptr) yaagl_gptk12.D3D12GetInterface
+110 stdcall D3D12SerializeRootSignature(ptr long ptr ptr) yaagl_gptk12.D3D12SerializeRootSignature
+111 stdcall D3D12SerializeVersionedRootSignature(ptr ptr ptr) yaagl_gptk12.D3D12SerializeVersionedRootSignature

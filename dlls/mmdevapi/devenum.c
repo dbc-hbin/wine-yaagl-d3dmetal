@@ -518,6 +518,17 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
 
                 PropVariantClear(&pv2);
             }
+            else if (!wcscmp(drvs.module_name, L"winecoreaudio.drv"))
+            {
+                PROPVARIANT identity;
+
+                /* Wwise Motion reads USB VID/PID through the legacy device path. */
+                PropVariantInit(&identity);
+                if (SUCCEEDED(MMDevice_GetPropValue(id, flow,
+                        (const PROPERTYKEY *)&DEVPKEY_Device_InstanceId, &identity)) && identity.vt == VT_LPWSTR)
+                    MMDevice_SetPropValue(id, flow, &devicepath_key, &identity);
+                PropVariantClear(&identity);
+            }
 
             MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_DeviceInterface_FriendlyName, &pv);
 

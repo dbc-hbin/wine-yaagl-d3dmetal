@@ -201,7 +201,9 @@ extern void macdrv_set_cocoa_retina_mode(bool new_mode);
 
 /* cursor */
 extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
+struct macdrv_native_cursor_context;
 extern int macdrv_get_cursor_position(CGPoint *pos);
+extern bool macdrv_get_native_cursor_context(struct macdrv_native_cursor_context *context, WineWindow *candidate);
 extern int macdrv_set_cursor_position(CGPoint pos);
 extern int macdrv_clip_cursor(CGRect rect);
 
@@ -254,6 +256,7 @@ extern CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id);
 /* event */
 enum {
     APP_QUIT_REQUESTED,
+    CLIENT_SURFACE_PRESENTED, /* CW HACK 22435 */
     DISPLAYS_CHANGED,
     HOTKEY_PRESS,
     KEY_PRESS,
@@ -269,6 +272,7 @@ enum {
     WINDOW_BROUGHT_FORWARD,
     WINDOW_CLOSE_REQUESTED,
     WINDOW_DID_UNMINIMIZE,
+    WINDOW_NATIVE_CURSOR_SYNC,
     WINDOW_DRAG_BEGIN,
     WINDOW_DRAG_END,
     WINDOW_FRAME_CHANGED,
@@ -286,6 +290,11 @@ enum {
 
 typedef uint64_t macdrv_event_mask;
 
+struct macdrv_native_cursor_context
+{
+    void *window;
+};
+
 typedef struct macdrv_event {
     int                 refs;
     int                 deliver;
@@ -295,6 +304,10 @@ typedef struct macdrv_event {
         struct {
             int reason;
         }                                           app_quit_requested;
+        /* CW HACK 22435 */
+        struct {
+            void           *client_surface;
+        }                                           client_surface_presented;
         struct {
             bool activating;
         }                                           displays_changed;
@@ -436,6 +449,8 @@ struct window_surface;
 
 extern WineWindow *macdrv_create_cocoa_window(const struct macdrv_window_features* wf,
         CGRect frame, void* hwnd, WineEventQueue *queue);
+extern WineWindow *macdrv_retain_cocoa_window(WineWindow *window);
+extern void macdrv_release_cocoa_window(WineWindow *window);
 extern void macdrv_destroy_cocoa_window(WineWindow *window);
 extern void* macdrv_get_window_hwnd(WineWindow *window);
 extern void macdrv_set_cocoa_window_features(WineWindow *window,
@@ -520,5 +535,17 @@ extern void macdrv_destroy_status_item(WineStatusItem *item);
 extern void macdrv_set_status_item_image(WineStatusItem *item, CGImageRef cgimage);
 extern void macdrv_set_status_item_tooltip(WineStatusItem *item, CFStringRef cftip);
 
+
+/* CW HACK 22435 */
+extern void macdrv_client_surface_presented(const macdrv_event *event);
+extern void macdrv_retain_d3dmetal_client_surface(void *surface);
+extern void macdrv_release_d3dmetal_client_surface(void *surface);
+extern void *macdrv_get_view_d3dmetal_client_surface(WineContentView *view);
+extern void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface);
+extern void *macdrv_create_d3dmetal_view_owner(void *context, WineContentView *view);
+extern void *macdrv_get_d3dmetal_view_owner(void *owner);
+extern void macdrv_release_d3dmetal_view_owner(void *owner);
+extern void macdrv_destroy_d3dmetal_view_owner(void *context);
+extern void macdrv_release_d3dmetal_content_view(WineContentView *view);
 
 #endif  /* __WINE_MACDRV_COCOA_H */

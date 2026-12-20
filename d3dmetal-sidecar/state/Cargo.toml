@@ -1,0 +1,14 @@
+[package]
+name = "yaagl-sidecar-state"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[profile.release]
+codegen-units = 1
+lto = true

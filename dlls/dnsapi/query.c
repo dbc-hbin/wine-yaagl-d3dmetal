@@ -807,21 +807,37 @@ static struct
 
 void init_hostinfo( void )
 {
-    struct get_hostinfo_params params;
+    struct get_hostinfo_params params = { .name = hostinfo.name };
 
-    params.name  = hostinfo.name;
-    params.cname = hostinfo.cname;
-    params.ip4   = &hostinfo.ip4;
-    params.ip6   = &hostinfo.ip6;
     RESOLV_CALL( get_hostinfo, &params );
+}
+
+static BOOL CALLBACK resolve_hostinfo( INIT_ONCE *once, void *param, void **context )
+{
+    struct get_hostinfo_params params = { hostinfo.name, hostinfo.cname, &hostinfo.ip4, &hostinfo.ip6 };
+
+    RESOLV_CALL( get_hostinfo, &params );
+    return TRUE;
+}
+
+static BOOL is_local_hostname( const char *name )
+{
+    const char *dot = strchr( hostinfo.name, '.' );
+
+    if (!stricmp( name, hostinfo.name )) return TRUE;
+    /* ComputerNameDnsHostname omits the Bonjour domain. */
+    return dot && (!stricmp( dot, ".local" ) || !stricmp( dot, ".local." )) &&
+           strlen( name ) == dot - hostinfo.name && !strnicmp( name, hostinfo.name, dot - hostinfo.name );
 }
 
 static DNS_STATUS do_query_hostname( const char *name, WORD type, DNS_RECORDA **result )
 {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     static const IP6_ADDRESS ip6_zero;
     DNS_RRSET rrset;
     DNS_RECORDA *rec;
 
+    InitOnceExecuteOnce( &once, resolve_hostinfo, NULL, NULL );
     DNS_RRSET_INIT( rrset );
     switch (type)
     {
@@ -832,7 +848,7 @@ static DNS_STATUS do_query_hostname( const char *name, WORD type, DNS_RECORDA **
             if ((rec = create_cname_record( hostinfo.name, hostinfo.cname ))) DNS_RRSET_ADD( rrset, (DNS_RECORD *)rec );
             if ((rec = create_a_record( hostinfo.cname, &hostinfo.ip4 ))) DNS_RRSET_ADD( rrset, (DNS_RECORD *)rec );
         }
-        else if ((rec = create_a_record( hostinfo.name, &hostinfo.ip4 ))) DNS_RRSET_ADD( rrset, (DNS_RECORD *)rec );
+        else if ((rec = create_a_record( name, &hostinfo.ip4 ))) DNS_RRSET_ADD( rrset, (DNS_RECORD *)rec );
         break;
 
     case DNS_TYPE_AAAA:
@@ -842,7 +858,7 @@ static DNS_STATUS do_query_hostname( const char *name, WORD type, DNS_RECORDA **
             if ((rec = create_cname_record( hostinfo.name, hostinfo.cname ))) DNS_RRSET_ADD( rrset, (DNS_RECORD *)rec );
             if ((rec = create_aaaa_record( hostinfo.cname, &hostinfo.ip6 ))) DNS_RRSET_ADD( rrset, (DNS_RECORD *)rec );
         }
-        else if ((rec = create_aaaa_record( hostinfo.name, &hostinfo.ip6 ))) DNS_RRSET_ADD( rrset, (DNS_RECORD *)rec );
+        else if ((rec = create_aaaa_record( name, &hostinfo.ip6 ))) DNS_RRSET_ADD( rrset, (DNS_RECORD *)rec );
         break;
 
     case DNS_TYPE_CNAME:
@@ -913,7 +929,7 @@ DNS_STATUS WINAPI DnsQuery_UTF8( const char *name, WORD type, DWORD options, voi
 
     if ((ret = DnsValidateName_UTF8( name, DnsNameDomain )) && ret != DNS_ERROR_NON_RFC_NAME) return ret;
 
-    if ((type == DNS_TYPE_A || type == DNS_TYPE_AAAA || type == DNS_TYPE_CNAME) && !stricmp( name, hostinfo.name ))
+    if ((type == DNS_TYPE_A || type == DNS_TYPE_AAAA || type == DNS_TYPE_CNAME) && is_local_hostname( name ))
     {
         return do_query_hostname( name, type, result );
     }

@@ -198,15 +198,43 @@ static const OSType WineHotKeySignature = 'Wine';
 
     - (void) postEventObject:(MacDrvEvent*)event
     {
-        NSIndexSet* indexes;
+        MacDrvEvent* lastEvent;
+        NSUInteger cleanupCount, eventCount;
 
         [eventsLock lock];
 
-        indexes = [events indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop){
-            return ((MacDrvEvent*)obj)->event->deliver <= 0;
-        }];
-        [events removeObjectsAtIndexes:indexes];
+        /* Shared events can become obsolete after another queue delivers them.  Inspect
+           a bounded rotating slice so every retained event is eventually reconsidered
+           without scanning or allocating in proportion to the full queue on each post. */
+        eventCount = [events count];
+        cleanupCount = MIN(eventCount, 16);
+        if (eventCount && cleanupIndex >= eventCount) cleanupIndex %= eventCount;
+        while (cleanupCount-- && eventCount)
+        {
+            MacDrvEvent* candidate = events[cleanupIndex];
 
+            if (__atomic_load_n(&candidate->event->deliver, __ATOMIC_RELAXED) <= 0)
+            {
+                [events removeObjectAtIndex:cleanupIndex];
+                eventCount--;
+                if (cleanupIndex >= eventCount) cleanupIndex = 0;
+            }
+            else if (++cleanupIndex >= eventCount)
+                cleanupIndex = 0;
+        }
+
+        if (event->event->type == CLIENT_SURFACE_PRESENTED &&
+            (lastEvent = [events lastObject]) &&
+            lastEvent->event->type == CLIENT_SURFACE_PRESENTED &&
+            lastEvent->event->window == event->event->window &&
+            lastEvent->event->client_surface_presented.client_surface ==
+                event->event->client_surface_presented.client_surface)
+        {
+            /* One unhandled present already updates this surface; the duplicate
+             * would only repeat the same window-thread work and wakeup. */
+            [eventsLock unlock];
+            return;
+        }
         [events addObject:event];
         [eventsLock unlock];
 
@@ -251,8 +279,10 @@ static const OSType WineHotKeySignature = 'Wine';
             {
                 [[event retain] autorelease];
                 [events removeObjectAtIndex:index];
+                if (index < cleanupIndex) cleanupIndex--;
+                else if (cleanupIndex >= [events count]) cleanupIndex = 0;
 
-                if (event->event->deliver == INT_MAX ||
+                if (__atomic_load_n(&event->event->deliver, __ATOMIC_RELAXED) == INT_MAX ||
                     InterlockedDecrementNoFence(&event->event->deliver) >= 0)
                 {
                     ret = event;
@@ -272,6 +302,7 @@ static const OSType WineHotKeySignature = 'Wine';
     @autoreleasepool
     {
         NSIndexSet* indexes;
+        NSArray* removed;
 
         [eventsLock lock];
 
@@ -280,9 +311,14 @@ static const OSType WineHotKeySignature = 'Wine';
             return block(event->event);
         }];
 
+        /* Releasing an event can drop the last client-surface reference, whose
+         * view disposal runs OnMainThread and re-enters this queue's lock. */
+        removed = [[events objectsAtIndexes:indexes] retain];
         [events removeObjectsAtIndexes:indexes];
+        cleanupIndex = 0;
 
         [eventsLock unlock];
+        [removed release];
     }
     }
 
@@ -307,10 +343,12 @@ static const OSType WineHotKeySignature = 'Wine';
         query->done = FALSE;
 
         [self postEvent:event];
-        macdrv_release_event(event);
         timedout = ![[WineApplicationController sharedController] waitUntilQueryDone:&query->done
                                                                              timeout:timeoutDate
                                                                        processEvents:(flags & WineQueryProcessEvents) != 0];
+        /* A timed-out query must remain queued: every current query type can invoke
+           application code or perform an ordered lifecycle transition. */
+        macdrv_release_event(event);
         return !timedout && query->status;
     }
 
@@ -613,6 +651,11 @@ void macdrv_release_event(macdrv_event *event)
     {
         switch (event->type)
         {
+            case CLIENT_SURFACE_PRESENTED:
+#if defined(__x86_64__) || defined(__aarch64__)
+                macdrv_release_d3dmetal_client_surface(event->client_surface_presented.client_surface);
+#endif
+                break;
             case KEYBOARD_CHANGED:
                 CFRelease(event->keyboard_changed.uchr);
                 CFRelease(event->keyboard_changed.input_source);
