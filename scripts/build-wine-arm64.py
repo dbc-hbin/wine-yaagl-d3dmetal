@@ -128,6 +128,10 @@ def stage_runtime(base, volume, native_fg, loader, output):
         tree = Path(tmp) / 'runtime'
         # Use the complete provisioned launcher, not the ad-hoc make install bundle.
         shutil.copytree(base / 'wine', tree, symlinks=True, ignore=shutil.ignore_patterns('wine.app'))
+        # Relocate the host before introducing the signed loader and Apple frameworks.
+        bundle = runpy.run_path(str(SCRIPTS / 'bundle-arm64-dependencies.py'))['bundle']
+        bundle(tree, base / 'obj', package['load_commands'])
+        package['relocate_runtime'](tree)
         app = tree / UNIX / 'wine.app'
         shutil.copytree(loader, app, symlinks=True)
         check_loader(app)

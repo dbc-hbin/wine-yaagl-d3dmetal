@@ -57,11 +57,11 @@ if [ -f "$wine_root/yaagl-d3dmetal-runtime.json" ]; then
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$wine_lib/external/libd3dshared.dylib"
   gst_root="$wine_lib/GStreamer.framework/Versions/1.0"
   dyld_fallback="$wine_lib"
-  if [ -f "$wine_lib/wine/aarch64-unix/libcrossarchitecture.so" ]; then
-    # The local ARM build links against the operator's native dependency prefix.
-    dyld_fallback="$wine_lib:/opt/homebrew/lib:/usr/local/lib:/usr/lib"
-  fi
-  if [ -d "$gst_root/lib" ]; then
+  if [ -d "$wine_lib/gstreamer-1.0" ]; then
+    gst_root="$wine_root"
+    dyld_fallback="$wine_lib:/usr/lib"
+    unset GST_PLUGIN_PATH GST_PLUGIN_PATH_1_0 GST_PLUGIN_SCANNER_1_0
+  elif [ -d "$gst_root/lib" ]; then
     dyld_fallback="$gst_root/lib:$dyld_fallback"
   fi
   export DYLD_FALLBACK_LIBRARY_PATH="$dyld_fallback"
